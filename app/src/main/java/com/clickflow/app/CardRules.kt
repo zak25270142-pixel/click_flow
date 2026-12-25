@@ -19,12 +19,16 @@ object CardRules {
         return j
     }
 
-    /** 删除/移出该位置是否会留下孤立的 elif / else */
+    /** 删除/移出该位置是否会留下孤立的 elif / else，或把后续分支并到前一条链上 */
     fun removalOk(list: List<Card>, idx: Int): Boolean {
         if (idx !in list.indices) return false
         val card = list[idx]
-        if (card.type == "if" || card.type == "elif") {
-            val next = list.getOrNull(idx + 1)
+        val next = list.getOrNull(idx + 1)
+        if (card.type == "if") {
+            // if 永远是链头，后面还跟着 elif/else 时不能单独移走
+            if (next != null && isBranchTail(next.type)) return false
+        } else if (card.type == "elif") {
+            // elif 后面还跟着 elif/else 时，只有前面是 if/elif（同一条链的中间）才能移走
             if (next != null && isBranchTail(next.type)) {
                 val prev = list.getOrNull(idx - 1)
                 if (prev == null || !isBranchHead(prev.type)) return false

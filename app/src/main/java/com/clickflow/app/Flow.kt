@@ -31,7 +31,7 @@ data class Point(
     }
 }
 
-/** 相对坐标点（绑定在某张快照上；dx,dy = 相对该快照匹配到的模板左上角的 px 偏移） */
+/** 相对坐标点（绑定在某张快照上；dx,dy = 相对该快照匹配到的模板中心的 px 偏移） */
 data class RelPoint(
     var id: String = "",
     var name: String = "",
@@ -59,6 +59,7 @@ data class RelPoint(
  *  - file + threshold：模板 PNG + 命中阈值
  *  - 查找范围：默认 roiBound=false 定死在拍快照时的框（rx,ry,rw,rh 归一化整屏）；
  *    roiBound=true 时改用 roiA/roiB 两个坐标点（绝对或别的快照的相对点）围成的矩形
+ *  - tx,ty,tw,th：拍摄时模板所在的整屏归一化矩形（固定不变，只用于画布可视化，不参与查找）
  *  - rels：绑定的多个相对坐标点
  */
 data class Snapshot(
@@ -71,6 +72,10 @@ data class Snapshot(
     var ry: Float = 0.4f,
     var rw: Float = 0.6f,
     var rh: Float = 0.15f,
+    var tx: Float = 0.2f,
+    var ty: Float = 0.4f,
+    var tw: Float = 0.6f,
+    var th: Float = 0.15f,
     var roiA: String = "",
     var roiB: String = "",
     var rels: MutableList<RelPoint> = mutableListOf()
@@ -83,6 +88,8 @@ data class Snapshot(
         put("roiBound", roiBound)
         put("rx", rx.toDouble()); put("ry", ry.toDouble())
         put("rw", rw.toDouble()); put("rh", rh.toDouble())
+        put("tx", tx.toDouble()); put("ty", ty.toDouble())
+        put("tw", tw.toDouble()); put("th", th.toDouble())
         put("roiA", roiA); put("roiB", roiB)
         val arr = JSONArray()
         rels.forEach { arr.put(it.toJson()) }
@@ -101,6 +108,10 @@ data class Snapshot(
                 ry = o.optDouble("ry", 0.4).toFloat(),
                 rw = o.optDouble("rw", 0.6).toFloat(),
                 rh = o.optDouble("rh", 0.15).toFloat(),
+                tx = o.optDouble("tx", o.optDouble("rx", 0.2)).toFloat(),
+                ty = o.optDouble("ty", o.optDouble("ry", 0.4)).toFloat(),
+                tw = o.optDouble("tw", o.optDouble("rw", 0.6)).toFloat(),
+                th = o.optDouble("th", o.optDouble("rh", 0.15)).toFloat(),
                 roiA = o.optString("roiA", ""),
                 roiB = o.optString("roiB", "")
             )
@@ -114,7 +125,7 @@ data class Snapshot(
 /**
  * 编程积木：
  *  - delay：延时 ms
- *  - tap：点击 ptA；dur=按住时长 ms(≥1)；jitter=随机抖动半径 px
+ *  - tap：点击 ptA；dur=按住时长 ms(≥1)；jitter=随机抖动半径 px；blocking=是否阻塞（false 发出点击后立即继续，相邻非阻塞点击合并成一次多指同时点击）
  *  - drag：拖动 ptA → ptB；dur=滑动时长 ms(≥1)
  *  - if / elif：条件 = 检测到/未检测到 快照 snapId；thresholdOverride(0=用快照阈值)；body=唯一卡槽
  *  - else：body=唯一卡槽（同层紧跟 if/elif 组成分支链）
@@ -128,6 +139,7 @@ data class Card(
     var ptB: String = "",
     var dur: Int = 40,
     var jitter: Int = 0,
+    var blocking: Boolean = true,
     var snapId: String = "",
     var notFound: Boolean = false,
     var thresholdOverride: Float = 0f,
@@ -142,7 +154,7 @@ data class Card(
     fun toJson(): JSONObject = JSONObject().apply {
         put("type", type)
         put("ptA", ptA); put("ptB", ptB)
-        put("dur", dur); put("jitter", jitter)
+        put("dur", dur); put("jitter", jitter); put("blocking", blocking)
         put("snapId", snapId); put("notFound", notFound)
         put("thresholdOverride", thresholdOverride.toDouble())
         put("maxRounds", maxRounds); put("maxTimeMs", maxTimeMs); put("intervalMs", intervalMs)
@@ -160,6 +172,7 @@ data class Card(
                 ptB = o.optString("ptB", ""),
                 dur = o.optInt("dur", 40),
                 jitter = o.optInt("jitter", 0),
+                blocking = o.optBoolean("blocking", true),
                 snapId = o.optString("snapId", ""),
                 notFound = o.optBoolean("notFound", false),
                 thresholdOverride = o.optDouble("thresholdOverride", 0.0).toFloat(),

@@ -23,7 +23,7 @@ import kotlin.random.Random
  *  - 条件：检测到/未检测到 某快照（阈值 = 该积木的覆盖阈值 >0，否则快照阈值）；坐标点未绑定/找不到快照 → 不成立
  *  - while：可选快照条件 + 次数上限 + 时间上限 + 每轮最少间隔；属性全空 = while 1
  *  - delayUntil：轮询直到快照条件成立，可设最大等待时间（0=不限）与轮询间隔（默认 100ms）
- *  - 点击/拖动：引用坐标点；绝对点=固定整屏坐标；相对点=所属快照匹配落点左上角 + (dx,dy)
+ *  - 点击/拖动：引用坐标点；绝对点=固定整屏坐标；相对点=所属快照匹配落点的模板中心 + (dx,dy)
  *  - 相对点解析时若所属快照不在本次缓存中，会重新查找该快照（其查找范围若是绑定两点则递归解析，防环靠编辑期 DAG 校验）
  *  - 任何点击/拖动/延时后清空快照匹配缓存（屏幕可能已变）；条件求值每次重新捕获
  */
@@ -46,6 +46,17 @@ class FlowRunner(
     private var job: Job? = null
     private val scope = CoroutineScope(Dispatchers.Default)
     private val snapCache = HashMap<String, Bitmap>()
+    /** 当前屏幕缓存帧：同一轮连续条件判断复用同一张截图；动作/延时/循环间隔后由 clearCache 释放 */
+    private var cachedFrame: Bitmap? = null
+    private var cachedMasks: List<Rect> = emptyList()
+    /** 同一帧复用的查找器（整屏灰度金字塔只在截新帧时构建一次，别每个条件都重建） */
+    private var cachedFinder: TemplateFinder? = null
+    /** 帧序号：同一帧上的多次识别结果在可视化层归为一组同时显示 */
+    private var frameSeq = 0
+    private var cachedFrameSeq = 0
+    /** 非阻塞点击暂存：相邻的非阻塞点击合并成一次多指同时点击，遇到其它积木/本轮结束/满 4 个时一起发出 */
+    private data class PendingTap(val x: Float, val y: Float, val hold: Long, val label: String)
+    private val pendingTaps = ArrayList<PendingTap>()
 
     /** 当前屏幕下各快照最近一次成功匹配（任何操作后清空） */
     private val matchCache = HashMap<String, Find?>()
@@ -60,9 +71,11 @@ class FlowRunner(
             listener.onRunning(true)
             log("▶ 开始: ${flow.name}")
             try {
-                matchCache.clear()
+                clearCache()
+                pendingTaps.clear()
                 resolving.clear()
                 execList(flow.program)
+                flushPendingTaps()
                 log("■ 流程结束")
             } catch (c: CancellationException) {
                 log("⏸ 暂停：整体打断，下次从头开始")
@@ -70,6 +83,8 @@ class FlowRunner(
                 android.util.Log.e("ClickFlow", "runner error", t)
                 log("✗ 出错: ${t.javaClass.simpleName}: ${t.message}")
             } finally {
+                pendingTaps.clear()
+                clearCache()
                 listener.onActive(null)
                 listener.onRunning(false)
             }
@@ -87,7 +102,27 @@ class FlowRunner(
         if (j?.isActive != true) throw CancellationException("paused")
     }
 
-    private fun clearCache() = matchCache.clear()
+    private fun clearCache() {
+        matchCache.clear()
+        cachedFinder = null
+        cachedFrame?.let { try { it.recycle() } catch (_: Throwable) {} }
+        cachedFrame = null
+        cachedMasks = emptyList()
+    }
+
+    /** 把暂存的非阻塞点击一起发出（同一手势多笔 = 同时点多处）；不等待、不清帧缓存（未阻塞） */
+    private fun flushPendingTaps() {
+        if (pendingTaps.isEmpty()) return
+        val batch = pendingTaps.toList()
+        pendingTaps.clear()
+        val pts = batch.map { Triple(it.x, it.y, it.hold) }
+        svc.tapMany(pts)
+        for (t in batch) {
+            svc.flashTap(t.x, t.y)
+            val tag = if (batch.size > 1) " · 同时×${batch.size}" else " · 不阻塞"
+            log("点击［${t.label}］ @(${t.x.roundToInt()},${t.y.roundToInt()}) · ${t.hold}ms$tag")
+        }
+    }
 
     // ---------------- 执行 ----------------
 
@@ -96,6 +131,8 @@ class FlowRunner(
         while (i < cards.size) {
             checkActive()
             val c = cards[i]
+            // 相邻的非阻塞点击攒成一批同时发出；遇到其它积木先把手头这批发掉
+            if (!(c.type == "tap" && !c.blocking)) flushPendingTaps()
             if (c.type == "if") {
                 // 收集同层分支链：if + 连续 elif + 可选 else
                 val j = CardRules.chainEnd(cards, i)
@@ -120,7 +157,7 @@ class FlowRunner(
                     }
                 }
                 if (!matched) log("分支链无命中（无 else），跳过")
-                if (sig != Sig.NONE) return sig
+                if (sig != Sig.NONE) { flushPendingTaps(); return sig }
                 i = j
                 continue
             }
@@ -130,9 +167,10 @@ class FlowRunner(
                 continue
             }
             val sig = execCard(c)
-            if (sig != Sig.NONE) return sig
+            if (sig != Sig.NONE) { flushPendingTaps(); return sig }
             i++
         }
+        flushPendingTaps()
         return Sig.NONE
     }
 
@@ -158,9 +196,15 @@ class FlowRunner(
                 val hold = card.dur.coerceAtLeast(1).toLong()
                 val x = (p.first + jx).coerceIn(0f, sw - 1f)
                 val y = (p.second + jy).coerceIn(0f, sh - 1f)
+                if (!card.blocking) {
+                    pendingTaps.add(PendingTap(x, y, hold, name))
+                    if (pendingTaps.size >= 4) flushPendingTaps()
+                    return Sig.NONE
+                }
                 svc.tap(x, y, hold)
                 delay(hold)
                 clearCache()
+                svc.flashTap(x, y)
                 log("点击［$name］ @(${x.roundToInt()},${y.roundToInt()}) · ${hold}ms")
                 return Sig.NONE
             }
@@ -302,25 +346,48 @@ class FlowRunner(
                 return null
             }
             checkActive()
-            val frame = svc.capture()
+            var capMs = 0L
+            var buildMs = 0L
+            var frame = cachedFrame
             if (frame == null) {
-                log("✗ 截图失败：${svc.captureFailReason()}")
-                return null
+                val c0 = System.currentTimeMillis()
+                frame = svc.capture()
+                capMs = System.currentTimeMillis() - c0
+                if (frame == null) {
+                    log("✗ 截图失败：${svc.captureFailReason()}")
+                    return null
+                }
+                cachedFrame = frame
+                cachedMasks = svc.maskedRects()
+                val b0 = System.currentTimeMillis()
+                cachedFinder = TemplateFinder(frame)
+                buildMs = System.currentTimeMillis() - b0
+                frameSeq++
+                cachedFrameSeq = frameSeq
             }
             checkActive()
             val fw = frame.width
             val fh = frame.height
             val roi = resolveRoi(snap, fw, fh)
             if (roi == null) {
-                frame.recycle()
                 matchCache[snap.id] = null
                 return null
             }
-            val finder = TemplateFinder(frame)
-            val masks = svc.maskedRects()
-            val m = finder.find(tpl, roi, masks, threshold)
-            frame.recycle()
-            val f = if (m != null && m.conf >= threshold) Find(snap, m.conf, m.left, m.top) else null
+            val finder = cachedFinder ?: TemplateFinder(frame).also { cachedFinder = it }
+            val f0 = System.currentTimeMillis()
+            val m = finder.find(tpl, roi, cachedMasks, threshold)
+            val findMs = System.currentTimeMillis() - f0
+            val f: Find?
+            if (m != null && m.conf >= threshold) {
+                svc.flashLocate(true, m.left, m.top, tpl.width, tpl.height, roi, cachedFrameSeq)
+                f = Find(snap, m.conf, m.left, m.top)
+            } else {
+                svc.flashLocate(false, 0, 0, 0, 0, roi, cachedFrameSeq)
+                f = null
+            }
+            val nm = snap.name.takeIf { it.isNotBlank() } ?: snap.id
+            val res = if (f != null) "命中 ${String.format(java.util.Locale.US, "%.2f", f.conf)}" else "未命中"
+            log("⏱ 识别［$nm］ 截图 ${capMs}ms · 建索引 ${buildMs}ms · 查找 ${findMs}ms · $res · 框 ${roi.width()}×${roi.height()}")
             matchCache[snap.id] = f
             return f
         } finally {
@@ -358,8 +425,9 @@ class FlowRunner(
         val owner = flow.snapshots.firstOrNull { it.id == rel.first } ?: return null
         val rp = owner.rel(rel.second) ?: return null
         val f = locate(owner, fresh = false, threshold = owner.threshold) ?: return null
-        val x = (f.left + rp.dx).coerceIn(0f, (fw - 1).toFloat())
-        val y = (f.top + rp.dy).coerceIn(0f, (fh - 1).toFloat())
+        val tpl = getSnap(owner.file) ?: return null
+        val x = (f.left + tpl.width / 2f + rp.dx).coerceIn(0f, (fw - 1).toFloat())
+        val y = (f.top + tpl.height / 2f + rp.dy).coerceIn(0f, (fh - 1).toFloat())
         return x to y
     }
 

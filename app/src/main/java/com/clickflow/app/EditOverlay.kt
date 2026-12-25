@@ -4,8 +4,10 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.DashPathEffect
 import android.graphics.Paint
 import android.graphics.PixelFormat
+import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.drawable.GradientDrawable
 import android.os.SystemClock
@@ -36,10 +38,13 @@ import kotlin.math.min
 
 /**
  * 采集/编辑层：
- *  - 画布上只保留「取点」坐标点标记（可拖、点开改名/坐标/删除）；快照不在画布留痕
- *  - 「采样」临时生成一个取景框，调整后点「拍摄」：裁模板、保存快照（默认名为快照N，阈值 0.85，
- *    查找范围默认定死为该框），随后打开快照设置页细调（改名/阈值/查找范围/相对坐标点）
- *  - 「快照」打开快照列表，可重新打开任意快照设置/删除
+ *  - 画布上显示坐标点（绿圈，可拖；首次点选中，再点开改名/坐标/删除）
+ *  - 工具条中间固定两个动作键：
+ *      空闲：采样 / 快照
+ *      采样中：取消 / 拍摄（橙色取景框，可拖可缩放）
+ *      快照可视化：取消 / 保存（蓝色半透明画面+灰虚线模板框不可拖，蓝框检测范围可拖可缩放，
+ *                  「+点」添加橙色瞄准镜相对锚点）
+ *  - 「快照」列表每项有 预览（回到画布可视化）/ 编辑（快照设置）/ 删除
  */
 class EditOverlay(private val svc: ClickFlowService, private val store: FlowStore) {
 
@@ -49,7 +54,9 @@ class EditOverlay(private val svc: ClickFlowService, private val store: FlowStor
     private var layer: EditLayerView? = null
     private var showing = false
     private var toolbar: LinearLayout? = null
-    private var captureBtn: TextView? = null
+    private var actionBtn1: TextView? = null
+    private var actionBtn2: TextView? = null
+    private var deleteBtn: TextView? = null
     private var undoBtn: BarUi.ArrowView? = null
     private var redoBtn: BarUi.ArrowView? = null
     private var layerHidden = false
@@ -60,13 +67,35 @@ class EditOverlay(private val svc: ClickFlowService, private val store: FlowStor
     private var pickerCallback: ((String) -> Unit)? = null
     private var inputPanel: View? = null
     private var inputCleanup: (() -> Unit)? = null
-    private val undoStack = ArrayDeque<String>()
-    private val redoStack = ArrayDeque<String>()
-    private var dragStartJson: String? = null
+    /** 撤回/重做状态：流程 JSON + 采样框与采样中 + 预览上下文（保证采样/预览中间过程也能撤回） */
+    private data class UndoState(
+        val json: String,
+        val sampleActive: Boolean,
+        val sl: Float, val st: Float, val sr: Float, val sb: Float,
+        val previewId: String?,
+        val previewBase: String?,
+        val previewDepth: Int
+    )
+    private val undoStack = ArrayDeque<UndoState>()
+    private val redoStack = ArrayDeque<UndoState>()
+    private var dragStartState: UndoState? = null
 
     /** 临时采样框（归一化 left,top,right,bottom） */
     var tempSampleActive = false
     var sampleRect = RectF(0.15f, 0.42f, 0.85f, 0.54f)
+
+    /** 删除模式：点亮「删除」后点画布上的点/相对锚点直接删除，与采样互斥 */
+    var deleteMode = false
+        private set
+
+    /** 正在画布上可视化的快照 id；非空时处于「取消 / 保存」态 */
+    private var previewId: String? = null
+    private var previewBaseJson: String? = null
+    private var previewUndoDepth = 0
+    private var previewBmp: Bitmap? = null
+
+    fun previewSnapshot(): Snapshot? = previewId?.let { id -> flow.snapshots.firstOrNull { it.id == id } }
+    fun previewBitmap(): Bitmap? = previewBmp
 
     val isShowing: Boolean get() = showing
 
@@ -82,33 +111,43 @@ class EditOverlay(private val svc: ClickFlowService, private val store: FlowStor
         undoStack.clear()
         redoStack.clear()
         showing = true
-        layerHidden = false
         capturing = false
         tempSampleActive = false
+        deleteMode = false
+        clearPreview()
         buildToolbar(anchorX, anchorY, anchorCenterX)
         if (!showing) return
-        layer?.visibility = View.VISIBLE
+        // 眼睛全局统一：进入编辑自动睁眼保证画布可见，返回主条保持当前状态
+        svc.setEyeVisible(true)
+        layerHidden = !svc.isLayoutPreviewOn
+        layer?.visibility = if (layerHidden) View.INVISIBLE else View.VISIBLE
         layer?.selectedPointId = null
-        svc.setCanvasPassthrough(false)
+        layer?.selectedRelId = null
+        svc.setCanvasPassthrough(layerHidden)
         layer?.invalidate()
         refreshToolbar()
     }
 
     fun hide(restoreMainBar: Boolean = true) {
         closeAllPanels()
+        if (previewId != null) exitPreview(true)
         if (showing) save()
         showing = false
         layer?.visibility = View.VISIBLE
         toolbar = null
-        captureBtn = null
+        actionBtn1 = null
+        actionBtn2 = null
+        deleteBtn = null
         undoBtn = null
         redoBtn = null
         layerHidden = false
         capturing = false
         tempSampleActive = false
+        deleteMode = false
+        clearPreview()
         undoStack.clear()
         redoStack.clear()
-        dragStartJson = null
+        dragStartState = null
         svc.exitEditMode()
         if (!restoreMainBar) svc.hideBar()
     }
@@ -119,15 +158,19 @@ class EditOverlay(private val svc: ClickFlowService, private val store: FlowStor
         layer?.visibility = View.VISIBLE
         layer = null
         toolbar = null
-        captureBtn = null
+        actionBtn1 = null
+        actionBtn2 = null
+        deleteBtn = null
         undoBtn = null
         redoBtn = null
         layerHidden = false
         capturing = false
         tempSampleActive = false
+        deleteMode = false
+        clearPreview()
         undoStack.clear()
         redoStack.clear()
-        dragStartJson = null
+        dragStartState = null
     }
 
     fun save() {
@@ -156,10 +199,10 @@ class EditOverlay(private val svc: ClickFlowService, private val store: FlowStor
             content.addView(t, wwc)
             return t
         }
-        btn("+点") { addPoint() }
-        btn("采样") { toggleSampling() }
-        captureBtn = btn("拍摄") { doCapture() }
-        btn("快照") { openSnapshotList() }
+        btn("+点") { onAddPoint() }
+        actionBtn1 = btn("采样") { startSampling() }
+        actionBtn2 = btn("快照") { openSnapshotList() }
+        deleteBtn = btn("删除") { toggleDeleteMode() }
         svc.moveEyeToEditContent(content)
         fun arrow(left: Boolean, onTap: () -> Unit): BarUi.ArrowView {
             val a = BarUi.arrow(svc, left)
@@ -185,60 +228,182 @@ class EditOverlay(private val svc: ClickFlowService, private val store: FlowStor
         }
     }
 
+    private fun setAction(btn: TextView?, label: String, onTap: () -> Unit) {
+        if (btn == null) return
+        btn.text = label
+        btn.setOnClickListener { onTap() }
+    }
+
+    /** 中间两个动作键始终只有两个，按状态切换：采样/快照 ↔ 取消/拍摄 ↔ 取消/保存 */
     private fun refreshToolbar() {
-        captureBtn?.let {
-            it.alpha = if (tempSampleActive) 1f else 0.35f
+        when {
+            tempSampleActive -> {
+                setAction(actionBtn1, "取消") { cancelSampling() }
+                setAction(actionBtn2, "拍摄") { doCapture() }
+            }
+            previewId != null -> {
+                setAction(actionBtn1, "取消") { exitPreview(false) }
+                setAction(actionBtn2, "保存") { exitPreview(true) }
+            }
+            else -> {
+                setAction(actionBtn1, "采样") { startSampling() }
+                setAction(actionBtn2, "快照") { openSnapshotList() }
+            }
+        }
+        val db = deleteBtn
+        if (db != null) {
+            if (deleteMode) {
+                db.setTextColor(0xFFFF3B30.toInt())
+                db.setShadowLayer(8f * svc.resources.displayMetrics.density, 0f, 0f, 0xFFFF3B30.toInt())
+            } else {
+                db.setTextColor(BarUi.TEXT)
+                db.setShadowLayer(0f, 0f, 0f, 0)
+            }
         }
     }
 
-    fun toggleLayerHidden() {
-        layerHidden = !layerHidden
-        svc.setEditEyeIcon(layerHidden)
+    private fun toggleDeleteMode() {
+        deleteMode = !deleteMode
+        if (deleteMode) tempSampleActive = false
+        refreshToolbar()
+        layer?.invalidate()
+    }
+
+    fun deletePoint(p: Point) {
+        pushUndo()
+        flow.points.removeAll { it.id == p.id }
+        Flow.sanitizeReferences(flow)
+        if (layer?.selectedPointId == p.id) layer?.selectedPointId = null
+        layer?.invalidate()
+        save()
+    }
+
+    fun deleteRel(snap: Snapshot, rp: RelPoint) {
+        pushUndo()
+        snap.rels.removeAll { it.id == rp.id }
+        Flow.sanitizeReferences(flow)
+        if (layer?.selectedRelId == rp.id) layer?.selectedRelId = null
+        layer?.invalidate()
+        save()
+    }
+
+    /** 服务统一切换眼睛：显示/隐藏编辑画布并同步触摸穿透 */
+    fun applyEyeVisible(visible: Boolean) {
+        layerHidden = !visible
         layer?.visibility = if (layerHidden) View.INVISIBLE else View.VISIBLE
         svc.setCanvasPassthrough(layerHidden)
         if (!layerHidden) layer?.invalidate()
     }
 
-    private fun toggleSampling() {
-        if (tempSampleActive) {
-            tempSampleActive = false
-        } else {
-            closeAllPanels()
-            tempSampleActive = true
-            sampleRect = RectF(0.15f, 0.42f, 0.85f, 0.54f)
-        }
+    private fun startSampling() {
+        if (tempSampleActive) return
+        closeAllPanels()
+        pushUndo()
+        deleteMode = false
+        tempSampleActive = true
+        sampleRect = RectF(0.15f, 0.42f, 0.85f, 0.54f)
         refreshToolbar()
         layer?.invalidate()
     }
 
     fun cancelSampling() {
+        if (!tempSampleActive) return
+        pushUndo()
         tempSampleActive = false
         refreshToolbar()
         layer?.invalidate()
+    }
+
+    // ---------------- 快照可视化（蓝色画面 + 蓝色检测范围框 + 橙色相对锚点） ----------------
+
+    private fun startPreview(snapId: String) {
+        val snap = flow.snapshots.firstOrNull { it.id == snapId } ?: return
+        removeLib()
+        tempSampleActive = false
+        enterPreview(snap.id, snapshotJson(), undoStack.size)
+    }
+
+    /** 进入快照可视化编辑态；取消时回到 baseline */
+    private fun enterPreview(snapId: String, baselineJson: String, undoDepth: Int) {
+        previewId = snapId
+        previewBaseJson = baselineJson
+        previewUndoDepth = undoDepth
+        loadPreviewBitmap(snapId)
+        layer?.selectedPointId = null
+        layer?.selectedRelId = null
+        deleteMode = false
+        if (layerHidden) svc.setEyeVisible(true)
+        refreshToolbar()
+        updateUndoButtons()
+        layer?.invalidate()
+    }
+
+    private fun exitPreview(commit: Boolean) {
+        val base = previewBaseJson
+        if (!commit && base != null) {
+            flow = Flow.fromJson(JSONObject(base))
+            while (undoStack.size > previewUndoDepth) undoStack.removeLast()
+            redoStack.clear()
+            save()
+        } else {
+            save()
+        }
+        clearPreview()
+        tempSampleActive = false
+        deleteMode = false
+        layer?.selectedPointId = null
+        updateUndoButtons()
+        refreshToolbar()
+        layer?.invalidate()
+    }
+
+    private fun loadPreviewBitmap(snapId: String?) {
+        previewBmp?.let { try { it.recycle() } catch (_: Throwable) {} }
+        previewBmp = null
+        if (snapId == null) return
+        val file = flow.snapshots.firstOrNull { it.id == snapId }?.file ?: ""
+        previewBmp = if (file.isEmpty()) null else store.loadSnapshot(file)
+    }
+
+    private fun clearPreview() {
+        previewId = null
+        previewBaseJson = null
+        loadPreviewBitmap(null)
+        layer?.selectedRelId = null
     }
 
     // ---------------- 撤回 / 撤回撤回 ----------------
 
     private fun snapshotJson(): String = flow.toJson().toString()
 
+    private fun captureState(): UndoState = UndoState(
+        json = snapshotJson(),
+        sampleActive = tempSampleActive,
+        sl = sampleRect.left, st = sampleRect.top, sr = sampleRect.right, sb = sampleRect.bottom,
+        previewId = previewId,
+        previewBase = previewBaseJson,
+        previewDepth = previewUndoDepth
+    )
+
     private fun pushUndo() {
-        undoStack.addLast(snapshotJson())
+        undoStack.addLast(captureState())
         if (undoStack.size > 40) undoStack.removeFirst()
         redoStack.clear()
         updateUndoButtons()
     }
 
     private fun updateUndoButtons() {
-        undoBtn?.setAvailable(undoStack.isNotEmpty())
+        val canUndo = undoStack.isNotEmpty() && (previewId == null || undoStack.size > previewUndoDepth)
+        undoBtn?.setAvailable(canUndo)
         redoBtn?.setAvailable(redoStack.isNotEmpty())
     }
 
-    fun beginDragUndo() { dragStartJson = snapshotJson() }
+    fun beginDragUndo() { dragStartState = captureState() }
 
     fun endDragUndo() {
-        val before = dragStartJson ?: return
-        dragStartJson = null
-        if (before != snapshotJson()) {
+        val before = dragStartState ?: return
+        dragStartState = null
+        if (before != captureState()) {
             undoStack.addLast(before)
             if (undoStack.size > 40) undoStack.removeFirst()
             redoStack.clear()
@@ -246,29 +411,39 @@ class EditOverlay(private val svc: ClickFlowService, private val store: FlowStor
         }
     }
 
-    fun cancelDragUndo() { dragStartJson = null }
+    fun cancelDragUndo() { dragStartState = null }
 
-    private fun applyJson(json: String) {
-        flow = Flow.fromJson(JSONObject(json))
+    private fun applyState(st: UndoState) {
+        flow = Flow.fromJson(JSONObject(st.json))
+        tempSampleActive = st.sampleActive
+        sampleRect = RectF(st.sl, st.st, st.sr, st.sb)
         closeAllPanels()
         layer?.selectedPointId = null
-        tempSampleActive = false
-        layer?.invalidate()
+        layer?.selectedRelId = null
+        deleteMode = false
+        val pid = st.previewId?.takeIf { id -> flow.snapshots.any { it.id == id } }
+        previewId = pid
+        previewBaseJson = if (pid != null) st.previewBase else null
+        previewUndoDepth = if (pid != null) st.previewDepth else 0
+        loadPreviewBitmap(pid)
+        if (pid != null && layerHidden) svc.setEyeVisible(true)
         refreshToolbar()
+        layer?.invalidate()
         save()
     }
 
     private fun doUndo() {
+        if (previewId != null && undoStack.size <= previewUndoDepth) return
         val prev = undoStack.removeLastOrNull() ?: return
-        redoStack.addLast(snapshotJson())
-        applyJson(prev)
+        redoStack.addLast(captureState())
+        applyState(prev)
         updateUndoButtons()
     }
 
     private fun doRedo() {
         val next = redoStack.removeLastOrNull() ?: return
-        undoStack.addLast(snapshotJson())
-        applyJson(next)
+        undoStack.addLast(captureState())
+        applyState(next)
         updateUndoButtons()
     }
 
@@ -322,14 +497,77 @@ class EditOverlay(private val svc: ClickFlowService, private val store: FlowStor
 
     // ---------------- 取点 ----------------
 
+    /** 空闲态加绝对点；快照可视化态加该快照的橙色相对锚点 */
+    private fun onAddPoint() {
+        if (previewId != null) addRelPoint() else addPoint()
+    }
+
     private fun addPoint() {
         val id = store.nextPointId(flow)
         pushUndo()
         val p = Point(id = id, name = store.uniquePointName(flow), x = 0.5f, y = 0.5f)
         flow.points.add(p)
-        layer?.selectedPointId = id
+        layer?.selectedPointId = null
+        layer?.selectedRelId = null
         layer?.invalidate()
         save()
+    }
+
+    private fun addRelPoint() {
+        val snap = previewSnapshot() ?: return
+        pushUndo()
+        val rp = RelPoint(
+            id = store.nextRelId(snap),
+            name = store.nextRelName(snap),
+            dx = 0f,
+            dy = 0f
+        )
+        snap.rels.add(rp)
+        layer?.selectedPointId = null
+        layer?.selectedRelId = null
+        layer?.invalidate()
+        save()
+    }
+
+    fun openRelEditor(snap: Snapshot, rp: RelPoint) {
+        showInputDialog(
+            title = "相对坐标点设置",
+            message = null,
+            fields = listOf(
+                FieldSpec("名称", rp.name, numeric = false),
+                FieldSpec("偏移 X（px，相对快照中心）", fmtNum(rp.dx), numeric = false),
+                FieldSpec("偏移 Y（px）", fmtNum(rp.dy), numeric = false)
+            ),
+            columns = 1,
+            leadingActions = listOf(
+                ActionSpec("删除", 0xFFD92D20.toInt(), 0xFFFFE9E7.toInt()) { _ ->
+                    closeInputDialog()
+                    pushUndo()
+                    snap.rels.removeAll { it.id == rp.id }
+                    Flow.sanitizeReferences(flow)
+                    layer?.selectedRelId = null
+                    layer?.invalidate()
+                    save()
+                }
+            )
+        ) { vals ->
+            val nm = vals[0].trim()
+            val dx = vals[1].trim().toFloatOrNull()
+            val dy = vals[2].trim().toFloatOrNull()
+            when {
+                nm.isEmpty() -> { svc.toastX("名称不能为空"); false }
+                dx == null || dy == null -> { svc.toastX("偏移请输入数字（px，可负）"); false }
+                else -> {
+                    pushUndo()
+                    rp.name = nm
+                    rp.dx = dx
+                    rp.dy = dy
+                    layer?.invalidate()
+                    save()
+                    true
+                }
+            }
+        }
     }
 
     fun openPointEditor(p: Point) {
@@ -389,10 +627,12 @@ class EditOverlay(private val svc: ClickFlowService, private val store: FlowStor
         setVisible(false)
         scope.launch {
             var okId: String? = null
+            var baseline: String? = null
+            var undoDepth = 0
             var bmp: Bitmap? = null
             try {
                 delay(180)
-                bmp = svc.capture()
+                bmp = svc.capture(timeoutMs = 4000)
                 if (bmp == null) {
                     svc.toastX("截图失败：${svc.captureFailReason()}")
                 } else {
@@ -416,16 +656,22 @@ class EditOverlay(private val svc: ClickFlowService, private val store: FlowStor
                         store.saveSnapshot(crop, file)
                         crop.recycle()
                         val id = store.nextSnapshotId(flow)
+                        val nx = left.toFloat() / fw
+                        val ny = top.toFloat() / fh
+                        val nw = w.toFloat() / fw
+                        val nh = h.toFloat() / fh
                         val snap = Snapshot(
                             id = id,
                             name = store.uniqueSnapshotName(flow),
                             file = file,
                             threshold = 0.85f,
                             roiBound = false,
-                            rx = left.toFloat() / fw, ry = top.toFloat() / fh,
-                            rw = w.toFloat() / fw, rh = h.toFloat() / fh
+                            rx = nx, ry = ny, rw = nw, rh = nh,
+                            tx = nx, ty = ny, tw = nw, th = nh
                         )
+                        baseline = snapshotJson()
                         pushUndo()
+                        undoDepth = undoStack.size - 1
                         flow.snapshots.add(snap)
                         save()
                         okId = id
@@ -437,13 +683,15 @@ class EditOverlay(private val svc: ClickFlowService, private val store: FlowStor
                 try { bmp?.recycle() } catch (_: Throwable) {}
                 capturing = false
                 tempSampleActive = false
-                refreshToolbar()
-                layer?.invalidate()
+                val doneId = okId
+                val base = baseline
+                if (doneId != null && base != null && showing) {
+                    enterPreview(doneId, base, undoDepth)
+                } else {
+                    refreshToolbar()
+                    layer?.invalidate()
+                }
                 setVisible(true)
-            }
-            val doneId = okId
-            if (doneId != null && showing) {
-                layer?.post { if (showing) openSnapshotDetail(doneId) }
             }
         }
     }
@@ -615,11 +863,6 @@ class EditOverlay(private val svc: ClickFlowService, private val store: FlowStor
                     orientation = LinearLayout.HORIZONTAL
                     gravity = Gravity.CENTER_VERTICAL
                     setPadding(0, px(9f), 0, px(9f))
-                    isClickable = true
-                    setOnClickListener {
-                        removeLib()
-                        openSnapshotDetail(s.id)
-                    }
                 }
                 val thumb = ImageView(svc).apply {
                     scaleType = ImageView.ScaleType.FIT_CENTER
@@ -630,31 +873,41 @@ class EditOverlay(private val svc: ClickFlowService, private val store: FlowStor
                     setPadding(px(2f), px(2f), px(2f), px(2f))
                     store.loadSnapshot(s.file)?.let { setImageBitmap(it) }
                 }
-                row.addView(thumb, LinearLayout.LayoutParams(px(66f), px(48f)))
-                val col = LinearLayout(svc).apply { orientation = LinearLayout.VERTICAL }
-                col.addView(tv(s.name.takeIf { it.isNotBlank() } ?: s.id, 13.5f, 0xFF14181F.toInt(), true))
-                col.addView(tv(
-                    "阈值 ${f2s(s.threshold)} · 相对点 ${s.rels.size} · 查找范围" + (if (s.roiBound) "两点" else "拍时框"),
-                    11.5f, 0xFF5C6675.toInt()
-                ).apply { setPadding(0, px(3f), 0, 0) })
-                row.addView(col, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                row.addView(thumb, LinearLayout.LayoutParams(px(56f), px(40f)))
+                row.addView(tv(s.name.takeIf { it.isNotBlank() } ?: s.id, 13.5f, 0xFF14181F.toInt(), true).apply {
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
                     marginStart = px(10f)
                 })
-                row.addView(tv("删除", 12f, 0xFFD92D20.toInt(), true).apply {
-                    setPadding(px(10f), px(6f), px(10f), px(6f))
-                    background = GradientDrawable().apply {
-                        cornerRadius = px(8f).toFloat()
-                        setColor(0xFFFFE9E7.toInt())
+                fun pill(label: String, fg: Int, bg: Int, onTap: () -> Unit): TextView =
+                    tv(label, 11.5f, fg, true).apply {
+                        setPadding(px(9f), px(6f), px(9f), px(6f))
+                        background = GradientDrawable().apply {
+                            cornerRadius = px(8f).toFloat()
+                            setColor(bg)
+                        }
+                        setOnClickListener { onTap() }
                     }
-                    setOnClickListener {
-                        pushUndo()
-                        flow.snapshots.removeAll { it.id == s.id }
-                        Flow.sanitizeReferences(flow)
-                        save()
-                        layer?.invalidate()
-                        removeLib()
-                        openSnapshotList()
-                    }
+                row.addView(pill("预览", 0xFF2F6BFF.toInt(), 0xFFE8EEFF.toInt()) {
+                    startPreview(s.id)
+                })
+                row.addView(pill("编辑", 0xFF1B2430.toInt(), 0xFFF2F4F7.toInt()) {
+                    removeLib()
+                    openSnapshotDetail(s.id)
+                }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    marginStart = px(5f)
+                })
+                row.addView(pill("删除", 0xFFD92D20.toInt(), 0xFFFFE9E7.toInt()) {
+                    pushUndo()
+                    flow.snapshots.removeAll { it.id == s.id }
+                    Flow.sanitizeReferences(flow)
+                    save()
+                    layer?.invalidate()
+                    removeLib()
+                    openSnapshotList()
+                }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    marginStart = px(5f)
                 })
                 list.addView(row)
             }
@@ -695,7 +948,7 @@ class EditOverlay(private val svc: ClickFlowService, private val store: FlowStor
         val orig = flow.snapshots.firstOrNull { it.id == snapId } ?: return
         closeInputDialog()
         removePicker(); removeDetail(); removeLib()
-        val work = orig.copy(rels = orig.rels.map { it.copy() }.toMutableList())
+        val work = orig.copy()
         val d = svc.resources.displayMetrics.density
         fun px(v: Float) = (v * d + 0.5f).toInt()
         val (swi, shi) = svc.displaySize()
@@ -805,10 +1058,11 @@ class EditOverlay(private val svc: ClickFlowService, private val store: FlowStor
         }
         card.addView(swRoi)
 
-        val fixVals = listOf(
-            Math.round(work.rx * sw), Math.round(work.ry * sh),
-            Math.round(work.rw * sw), Math.round(work.rh * sh)
-        ).map { it.toString() }
+        val fixX = Math.round(work.rx * sw).coerceIn(0, swi - 1)
+        val fixY = Math.round(work.ry * sh).coerceIn(0, shi - 1)
+        val fixW = Math.round(work.rw * sw).coerceAtMost(swi - fixX)
+        val fixH = Math.round(work.rh * sh).coerceAtMost(shi - fixY)
+        val fixVals = listOf(fixX, fixY, fixW, fixH).map { it.toString() }
         val eFix = row4(listOf("X", "Y", "宽", "高"), fixVals)
 
         fun bindText(isA: Boolean): String =
@@ -841,7 +1095,7 @@ class EditOverlay(private val svc: ClickFlowService, private val store: FlowStor
             topMargin = px(6f)
         })
 
-        card.addView(tv("相对坐标点（偏移 = 相对快照匹配落点左上角的 px）", 12.5f, 0xFF374151.toInt(), true).apply {
+        card.addView(tv("相对坐标点（偏移 = 相对快照中心的 px）", 12.5f, 0xFF374151.toInt(), true).apply {
             setPadding(0, px(12f), 0, px(2f))
         })
         val relList = LinearLayout(svc).apply { orientation = LinearLayout.VERTICAL }
@@ -850,7 +1104,7 @@ class EditOverlay(private val svc: ClickFlowService, private val store: FlowStor
         var rebuildRels: () -> Unit = {}
 
         fun openRelDialog(editing: RelPoint?) {
-            val defName = editing?.name ?: store.nextRelName(work)
+            val defName = editing?.name ?: store.nextRelName(orig)
             showInputDialog(
                 title = if (editing == null) "添加相对坐标点" else "编辑相对坐标点",
                 message = null,
@@ -868,12 +1122,15 @@ class EditOverlay(private val svc: ClickFlowService, private val store: FlowStor
                     nm.isEmpty() -> { svc.toastX("名称不能为空"); false }
                     dx == null || dy == null -> { svc.toastX("偏移请输入数字（px，可负）"); false }
                     else -> {
+                        pushUndo()
                         if (editing == null) {
-                            work.rels.add(RelPoint(id = store.nextRelId(work), name = nm, dx = dx, dy = dy))
+                            orig.rels.add(RelPoint(id = store.nextRelId(orig), name = nm, dx = dx, dy = dy))
                         } else {
                             editing.name = nm; editing.dx = dx; editing.dy = dy
                         }
                         rebuildRels()
+                        layer?.invalidate()
+                        save()
                         true
                     }
                 }
@@ -882,11 +1139,11 @@ class EditOverlay(private val svc: ClickFlowService, private val store: FlowStor
 
         rebuildRels = lbl@{
             relList.removeAllViews()
-            if (work.rels.isEmpty()) {
+            if (orig.rels.isEmpty()) {
                 relList.addView(tv("暂无相对坐标点", 12f, 0xFF98A2B3.toInt()).apply { setPadding(0, px(6f), 0, px(6f)) })
                 return@lbl
             }
-            for (rp in work.rels.toList()) {
+            for (rp in orig.rels.toList()) {
                 val row = LinearLayout(svc).apply {
                     orientation = LinearLayout.HORIZONTAL
                     gravity = Gravity.CENTER_VERTICAL
@@ -909,8 +1166,12 @@ class EditOverlay(private val svc: ClickFlowService, private val store: FlowStor
                     }
                 row.addView(pillBtn("编辑", 0xFF1B2430.toInt(), 0xFFF2F4F7.toInt()) { openRelDialog(rp) })
                 row.addView(pillBtn("删除", 0xFFD92D20.toInt(), 0xFFFFE9E7.toInt()) {
-                    work.rels.remove(rp)
+                    pushUndo()
+                    orig.rels.remove(rp)
+                    Flow.sanitizeReferences(flow)
                     rebuildRels()
+                    layer?.invalidate()
+                    save()
                 }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                     marginStart = px(6f)
                 })
@@ -944,7 +1205,7 @@ class EditOverlay(private val svc: ClickFlowService, private val store: FlowStor
             gravity = Gravity.END
             setPadding(0, px(14f), 0, 0)
         }
-        foot.addView(tv("取消", 13f, 0xFF1B2430.toInt(), true).apply {
+        foot.addView(tv("关闭", 13f, 0xFF1B2430.toInt(), true).apply {
             setPadding(px(16f), px(9f), px(16f), px(9f))
             background = GradientDrawable().apply {
                 cornerRadius = px(10f).toFloat()
@@ -993,7 +1254,6 @@ class EditOverlay(private val svc: ClickFlowService, private val store: FlowStor
                     target.roiBound = bound
                     target.roiA = work.roiA
                     target.roiB = work.roiB
-                    target.rels = work.rels.toMutableList()
                     if (!bound) {
                         target.rx = fixedX.toFloat() / sw
                         target.ry = fixedY.toFloat() / sh
@@ -1264,8 +1524,6 @@ class EditOverlay(private val svc: ClickFlowService, private val store: FlowStor
 
     private fun fmtNum(v: Float): String =
         if (Math.abs(v - Math.round(v)) < 0.005f) Math.round(v).toString() else String.format(Locale.US, "%.2f", v).trimEnd('0').trimEnd('.')
-
-    private fun f2s(v: Float): String = String.format(Locale.US, "%.2f", v)
 }
 
 /** 坐标点标记绘制（编辑层与只读布局预览共用） */
@@ -1297,7 +1555,7 @@ class MarkerArt(private val dp: Float) {
 
     private fun withAlpha(color: Int, alpha: Int): Int = (color and 0x00FFFFFF) or (alpha shl 24)
 
-    private fun drawLabel(c: Canvas, s: String, cx: Float, cy: Float, sizeSp: Float) {
+    fun drawLabel(c: Canvas, s: String, cx: Float, cy: Float, sizeSp: Float) {
         val sz = sizeSp * dp
         textFill.textSize = sz
         textStroke.textSize = sz
@@ -1333,33 +1591,268 @@ class MarkerArt(private val dp: Float) {
     }
 }
 
-/** 只读布局预览层：显示坐标点 */
+/**
+ * 只读布局预览层 + 运行时可视化：
+ *  - 常显：绝对坐标点、各快照拍摄框（黑虚线+中心十字）、相对锚点（橙圈+黄连线）
+ *  - 运行时特效（各 0.1s）：点击位置高亮圈、识别命中绿色虚线框、未命中在查找范围中心打红 X
+ *  - 眼睛睁着时运行也不隐藏；标记/特效矩形通过 maskedRects() 从模板查找中剔除，避免干扰识别
+ */
 class LayoutPreviewView(private val svc: ClickFlowService, private val flow: Flow) : View(svc) {
+    private val dp = resources.displayMetrics.density
     private val art = MarkerArt(resources.displayMetrics.density)
     private val loc = IntArray(2)
+    private val lock = Any()
+    private val taps = ArrayList<TapFlash>()
+    private val locates = ArrayList<LocateFlash>()
+    private data class TapFlash(val x: Float, val y: Float, val at: Long)
+    private data class LocateFlash(val found: Boolean, val l: Float, val t: Float, val r: Float, val b: Float, val at: Long, val frameSeq: Int)
+
+    private val dashed = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        color = 0xFF000000.toInt()
+        strokeWidth = 1f * dp
+        pathEffect = DashPathEffect(floatArrayOf(5f * dp, 3f * dp), 0f)
+    }
+    private val cross = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        color = 0xFF000000.toInt()
+        strokeWidth = 1.8f * dp
+        strokeCap = Paint.Cap.ROUND
+    }
+    private val link = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        color = 0xFFFFD400.toInt()
+        strokeWidth = 1f * dp
+        strokeCap = Paint.Cap.ROUND
+    }
+    private val anchorStroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        color = 0xFFFF9500.toInt()
+        strokeCap = Paint.Cap.ROUND
+    }
+    private val anchorHalo = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        color = 0xCC0B1118.toInt()
+        strokeCap = Paint.Cap.ROUND
+    }
+    private val anchorDot = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+        color = 0xFFFF9500.toInt()
+    }
+    private val tapFill = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+        color = 0x55FFD400
+    }
+    private val tapStroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        color = 0xFFFFD400.toInt()
+        strokeWidth = 2.5f * dp
+        strokeCap = Paint.Cap.ROUND
+    }
+    private val tapDot = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+        color = Color.WHITE
+    }
+    private val foundBox = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        color = 0xFF22C55E.toInt()
+        strokeWidth = 2f * dp
+        pathEffect = DashPathEffect(floatArrayOf(6f * dp, 4f * dp), 0f)
+    }
+    private val xHalo = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        color = 0xCC0B1118.toInt()
+        strokeWidth = 5f * dp
+        strokeCap = Paint.Cap.ROUND
+    }
+    private val xStroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        color = 0xFFFF3B30.toInt()
+        strokeWidth = 2.5f * dp
+        strokeCap = Paint.Cap.ROUND
+    }
+
+    fun flashTap(x: Float, y: Float) {
+        val now = SystemClock.uptimeMillis()
+        synchronized(lock) { taps.add(TapFlash(x, y, now)) }
+        invalidate()
+        postDelayed({ invalidate() }, 130)
+    }
+
+    fun flashLocate(found: Boolean, left: Int, top: Int, w: Int, h: Int, roi: Rect, frameSeq: Int) {
+        val now = SystemClock.uptimeMillis()
+        val f = if (found) {
+            LocateFlash(true, left.toFloat(), top.toFloat(), (left + w).toFloat(), (top + h).toFloat(), now, frameSeq)
+        } else {
+            val cx = roi.exactCenterX(); val cy = roi.exactCenterY()
+            LocateFlash(false, cx, cy, cx, cy, now, frameSeq)
+        }
+        synchronized(lock) {
+            // 同一帧上的多次比对结果归为一组：清掉上一帧的，全部刷新为“现在”一起显示
+            locates.removeAll { it.frameSeq != frameSeq || now - it.at >= 100L }
+            for (i in locates.indices) locates[i] = locates[i].copy(at = now)
+            locates.add(f)
+        }
+        invalidate()
+        postDelayed({ invalidate() }, 130)
+    }
+
     override fun onDraw(canvas: Canvas) {
         getLocationOnScreen(loc)
         val (sw, sh) = svc.displaySize()
+        val w = sw.toFloat(); val h = sh.toFloat()
         canvas.save()
         canvas.translate(-loc[0].toFloat(), -loc[1].toFloat())
-        art.drawAll(canvas, flow, null, sw.toFloat(), sh.toFloat())
+        for (s in flow.snapshots) {
+            val l = s.tx * w; val t = s.ty * h
+            val r = l + s.tw * w; val b = t + s.th * h
+            canvas.drawRect(l, t, r, b, dashed)
+            val cx = (l + r) / 2f; val cy = (t + b) / 2f
+            val arm = 7f * dp
+            canvas.drawLine(cx - arm, cy, cx + arm, cy, cross)
+            canvas.drawLine(cx, cy - arm, cx, cy + arm, cross)
+        }
+        art.drawAll(canvas, flow, null, w, h)
+        for (s in flow.snapshots) {
+            val cx = (s.tx + s.tw / 2f) * w; val cy = (s.ty + s.th / 2f) * h
+            for (rp in s.rels) {
+                val x = cx + rp.dx; val y = cy + rp.dy
+                canvas.drawLine(x, y, cx, cy, link)
+                val rad = 10.5f * dp
+                val a = rad * 0.35f; val b = rad * 1.35f
+                anchorHalo.strokeWidth = 4.2f * dp
+                canvas.drawCircle(x, y, rad, anchorHalo)
+                canvas.drawLine(x - b, y, x - a, y, anchorHalo)
+                canvas.drawLine(x + a, y, x + b, y, anchorHalo)
+                canvas.drawLine(x, y - b, x, y - a, anchorHalo)
+                canvas.drawLine(x, y + a, x, y + b, anchorHalo)
+                anchorStroke.strokeWidth = 1.8f * dp
+                canvas.drawCircle(x, y, rad, anchorStroke)
+                canvas.drawLine(x - b, y, x - a, y, anchorStroke)
+                canvas.drawLine(x + a, y, x + b, y, anchorStroke)
+                canvas.drawLine(x, y - b, x, y - a, anchorStroke)
+                canvas.drawLine(x, y + a, x, y + b, anchorStroke)
+                canvas.drawCircle(x, y, 2.2f * dp, anchorDot)
+                val nm = rp.name.takeIf { it.isNotBlank() } ?: rp.id
+                art.drawLabel(canvas, nm, x, (y + rad + 15f * dp).coerceAtMost(h - 8f * dp), 11.5f)
+            }
+        }
+        val now = SystemClock.uptimeMillis()
+        val tapList: List<TapFlash>
+        val locList: List<LocateFlash>
+        synchronized(lock) {
+            taps.removeAll { now - it.at >= 100L }
+            locates.removeAll { now - it.at >= 100L }
+            tapList = taps.toList()
+            locList = locates.toList()
+        }
+        for (t in tapList) {
+            canvas.drawCircle(t.x, t.y, 16f * dp, tapFill)
+            canvas.drawCircle(t.x, t.y, 16f * dp, tapStroke)
+            canvas.drawCircle(t.x, t.y, 3f * dp, tapDot)
+        }
+        for (e in locList) {
+            if (e.found) {
+                canvas.drawRect(e.l, e.t, e.r, e.b, foundBox)
+            } else {
+                val arm = 11f * dp
+                canvas.drawLine(e.l - arm, e.t - arm, e.l + arm, e.t + arm, xHalo)
+                canvas.drawLine(e.l - arm, e.t + arm, e.l + arm, e.t - arm, xHalo)
+                canvas.drawLine(e.l - arm, e.t - arm, e.l + arm, e.t + arm, xStroke)
+                canvas.drawLine(e.l - arm, e.t + arm, e.l + arm, e.t - arm, xStroke)
+            }
+        }
         canvas.restore()
+    }
+
+    private fun addRect(out: MutableList<Rect>, l: Float, t: Float, r: Float, b: Float) {
+        val li = Math.floor(l.toDouble()).toInt()
+        val ti = Math.floor(t.toDouble()).toInt()
+        val ri = Math.ceil(r.toDouble()).toInt()
+        val bi = Math.ceil(b.toDouble()).toInt()
+        if (ri > li && bi > ti) out.add(Rect(li, ti, ri, bi))
+    }
+
+    /** 预览层上会被截进屏幕的标记/特效矩形（模板查找时剔除这些像素） */
+    fun maskedRects(): List<Rect> {
+        val (sw, sh) = svc.displaySize()
+        val w = sw.toFloat(); val h = sh.toFloat()
+        val out = ArrayList<Rect>()
+        for (p in flow.points) {
+            val cx = p.x * w; val cy = p.y * h
+            addRect(out, cx - 18f * dp, cy - 18f * dp, cx + 18f * dp, cy + 18f * dp)
+            val nm = p.name.takeIf { it.isNotBlank() } ?: p.id
+            val half = (nm.length.coerceAtLeast(1) * 6.5f + 6f) * dp
+            addRect(out, cx - half, cy + 10f * dp, cx + half, cy + 34f * dp)
+        }
+        for (s in flow.snapshots) {
+            val l = s.tx * w; val t = s.ty * h
+            val r = l + s.tw * w; val b = t + s.th * h
+            val th = 4f * dp
+            addRect(out, l - 2f * dp, t - 2f * dp, r + 2f * dp, t + th)
+            addRect(out, l - 2f * dp, b - th, r + 2f * dp, b + 2f * dp)
+            addRect(out, l - 2f * dp, t - 2f * dp, l + th, b + 2f * dp)
+            addRect(out, r - th, t - 2f * dp, r + 2f * dp, b + 2f * dp)
+            val cx = (l + r) / 2f; val cy = (t + b) / 2f
+            addRect(out, cx - 10f * dp, cy - 10f * dp, cx + 10f * dp, cy + 10f * dp)
+            val acx = (s.tx + s.tw / 2f) * w; val acy = (s.ty + s.th / 2f) * h
+            for (rp in s.rels) {
+                val x = acx + rp.dx; val y = acy + rp.dy
+                addRect(out, x - 20f * dp, y - 20f * dp, x + 20f * dp, y + 20f * dp)
+                val nm = rp.name.takeIf { it.isNotBlank() } ?: rp.id
+                val half = (nm.length.coerceAtLeast(1) * 6.5f + 6f) * dp
+                addRect(out, x - half, y + 10f * dp, x + half, y + 34f * dp)
+                val dx = acx - x; val dy = acy - y
+                val len = Math.hypot(dx.toDouble(), dy.toDouble()).toFloat()
+                if (len > 1f) {
+                    val steps = (len / (12f * dp)).toInt().coerceAtLeast(1)
+                    for (i in 0..steps) {
+                        val f = i.toFloat() / steps
+                        val px = x + dx * f; val py = y + dy * f
+                        addRect(out, px - 3f * dp, py - 3f * dp, px + 3f * dp, py + 3f * dp)
+                    }
+                }
+            }
+        }
+        val now = SystemClock.uptimeMillis()
+        synchronized(lock) {
+            taps.removeAll { now - it.at >= 100L }
+            for (t in taps) addRect(out, t.x - 18f * dp, t.y - 18f * dp, t.x + 18f * dp, t.y + 18f * dp)
+            locates.removeAll { now - it.at >= 100L }
+            for (e in locates) {
+                if (e.found) {
+                    val th = 4f * dp
+                    addRect(out, e.l - 2f * dp, e.t - 2f * dp, e.r + 2f * dp, e.t + th)
+                    addRect(out, e.l - 2f * dp, e.b - th, e.r + 2f * dp, e.b + 2f * dp)
+                    addRect(out, e.l - 2f * dp, e.t - 2f * dp, e.l + th, e.b + 2f * dp)
+                    addRect(out, e.r - th, e.t - 2f * dp, e.r + 2f * dp, e.b + 2f * dp)
+                } else {
+                    addRect(out, e.l - 14f * dp, e.t - 14f * dp, e.l + 14f * dp, e.t + 14f * dp)
+                }
+            }
+        }
+        return out
     }
 }
 
-/** 全屏透明画布：拖动坐标点 / 调整临时采样框 */
+/** 全屏透明画布：拖动坐标点 / 调整临时采样框 / 快照可视化编辑 */
 class EditLayerView(
     private val svc: ClickFlowService,
     private val overlay: EditOverlay
 ) : View(svc) {
 
     var selectedPointId: String? = null
+    var selectedRelId: String? = null
     private val dp = resources.displayMetrics.density
-    private var mode = 0        // 0无 1移动采样框 2缩放采样框 3拖坐标点
+    private var mode = 0        // 0无 1移采样框 2缩采样框 3拖坐标点 4移检测框 5缩检测框 6拖相对锚点
     private var downX = 0f
     private var downY = 0f
     private var sL0 = 0f; private var sT0 = 0f; private var sR0 = 0f; private var sB0 = 0f
     private var pX0 = 0f; private var pY0 = 0f
+    private var rL0 = 0f; private var rT0 = 0f; private var rR0 = 0f; private var rB0 = 0f
+    private var relDownX = 0f; private var relDownY = 0f
+    private var pointWasSelected = false
+    private var relWasSelected = false
     private var moved = false
     private var fwdTracking = false
     private var downTime = 0L
@@ -1371,7 +1864,7 @@ class EditLayerView(
 
     private val framePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
-        color = 0xFFFF5C7A.toInt()
+        color = 0xFFFF9500.toInt()
         strokeWidth = 2f * dp
         strokeCap = Paint.Cap.ROUND
     }
@@ -1383,11 +1876,60 @@ class EditLayerView(
     }
     private val frameFill = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
-        color = 0x22FF5C7A
+        color = 0x26FF9500
     }
     private val handleFill = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
-        color = 0xFFFF5C7A.toInt()
+        color = 0xFFFF9500.toInt()
+    }
+    private val previewBmpPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
+        alpha = 140
+    }
+    private val previewTint = Paint().apply {
+        style = Paint.Style.FILL
+        color = 0x4D2F6BFF
+    }
+    private val dashedBorder = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        color = 0xFF000000.toInt()
+        strokeWidth = 1f * dp
+        pathEffect = DashPathEffect(floatArrayOf(5f * dp, 3f * dp), 0f)
+    }
+    private val centerCross = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        color = 0xFF000000.toInt()
+        strokeWidth = 1.8f * dp
+        strokeCap = Paint.Cap.ROUND
+    }
+    private val linkPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        color = 0xFFFFD400.toInt()
+        strokeWidth = 1f * dp
+        strokeCap = Paint.Cap.ROUND
+    }
+    private val roiPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        color = 0xFF2F6BFF.toInt()
+        strokeWidth = 2.2f * dp
+        strokeCap = Paint.Cap.ROUND
+    }
+    private val roiHandleFill = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+        color = 0xFF2F6BFF.toInt()
+    }
+    private val anchorStroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        color = 0xFFFF9500.toInt()
+        strokeCap = Paint.Cap.ROUND
+    }
+    private val anchorHalo = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        color = 0xCC0B1118.toInt()
+        strokeCap = Paint.Cap.ROUND
+    }
+    private val anchorDot = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+        color = 0xFFFF9500.toInt()
     }
 
     private fun clamp(v: Float, lo: Float, hi: Float): Float = if (v < lo) lo else if (v > hi) hi else v
@@ -1400,7 +1942,10 @@ class EditLayerView(
         val w = sw.toFloat(); val h = sh.toFloat()
         canvas.save()
         canvas.translate(-loc[0].toFloat(), -loc[1].toFloat())
+        val snap = overlay.previewSnapshot()
+        if (snap != null) drawSnapshotPreview(canvas, snap, w, h)
         art.drawAll(canvas, overlay.flow, selectedPointId, w, h)
+        if (snap != null) drawRelAnchors(canvas, snap, w, h)
         if (overlay.tempSampleActive) {
             val r = overlay.sampleRect
             val l = r.left * w; val t = r.top * h; val rr = r.right * w; val b = r.bottom * h
@@ -1424,6 +1969,87 @@ class EditLayerView(
         canvas.restore()
     }
 
+    /** 快照可视化：蓝色半透明画面 + 灰虚线模板框（固定），外加可拖动的蓝色检测范围框 */
+    private fun drawSnapshotPreview(c: Canvas, snap: Snapshot, w: Float, h: Float) {
+        val l = snap.tx * w; val t = snap.ty * h
+        val r = l + snap.tw * w; val b = t + snap.th * h
+        val bmp = overlay.previewBitmap()
+        if (bmp != null) c.drawBitmap(bmp, null, RectF(l, t, r, b), previewBmpPaint)
+        c.drawRect(l, t, r, b, previewTint)
+        c.drawRect(l, t, r, b, dashedBorder)
+        val cx = (l + r) / 2f
+        val cy = (t + b) / 2f
+        val arm = 7f * dp
+        c.drawLine(cx - arm, cy, cx + arm, cy, centerCross)
+        c.drawLine(cx, cy - arm, cx, cy + arm, centerCross)
+        val roi = roiRectPx(snap, w, h) ?: return
+        val out = 2.5f * dp
+        val dr = RectF(roi.left - out, roi.top - out, roi.right + out, roi.bottom + out)
+        c.drawRect(dr, roiPaint)
+        if (!snap.roiBound) {
+            for (pt in listOf(dr.left to dr.top, dr.right to dr.top, dr.left to dr.bottom, dr.right to dr.bottom)) {
+                c.drawCircle(pt.first, pt.second, 6f * dp, roiHandleFill)
+            }
+        }
+    }
+
+    /** 相对锚点：橙色圈 + 瞄准镜十字刻线（偏移从快照模板中心算起） */
+    private fun drawRelAnchors(c: Canvas, snap: Snapshot, w: Float, h: Float) {
+        val cx = (snap.tx + snap.tw / 2f) * w
+        val cy = (snap.ty + snap.th / 2f) * h
+        for (rp in snap.rels) {
+            c.drawLine(cx + rp.dx, cy + rp.dy, cx, cy, linkPaint)
+        }
+        for (rp in snap.rels) {
+            val x = cx + rp.dx
+            val y = cy + rp.dy
+            val sel = rp.id == selectedRelId
+            val rad = (if (sel) 12.5f else 10.5f) * dp
+            val a = rad * 0.35f
+            val b = rad * 1.35f
+            anchorHalo.strokeWidth = 4.2f * dp
+            c.drawCircle(x, y, rad, anchorHalo)
+            c.drawLine(x - b, y, x - a, y, anchorHalo)
+            c.drawLine(x + a, y, x + b, y, anchorHalo)
+            c.drawLine(x, y - b, x, y - a, anchorHalo)
+            c.drawLine(x, y + a, x, y + b, anchorHalo)
+            anchorStroke.strokeWidth = (if (sel) 2.2f else 1.8f) * dp
+            c.drawCircle(x, y, rad, anchorStroke)
+            c.drawLine(x - b, y, x - a, y, anchorStroke)
+            c.drawLine(x + a, y, x + b, y, anchorStroke)
+            c.drawLine(x, y - b, x, y - a, anchorStroke)
+            c.drawLine(x, y + a, x, y + b, anchorStroke)
+            c.drawCircle(x, y, 2.2f * dp, anchorDot)
+            val nm = rp.name.takeIf { it.isNotBlank() } ?: rp.id
+            art.drawLabel(c, nm, x, (y + rad + 15f * dp).coerceAtMost(h - 8f * dp), 11.5f)
+        }
+    }
+
+    /** 快照的检测范围矩形（px）；固定框直接用 rx/ry/rw/rh，绑定两点按点当前位置估算 */
+    private fun roiRectPx(snap: Snapshot, w: Float, h: Float): RectF? {
+        if (!snap.roiBound) {
+            val l = Math.round(snap.rx * w).toFloat()
+            val t = Math.round(snap.ry * h).toFloat()
+            val r = Math.round((snap.rx + snap.rw) * w).toFloat()
+            val b = Math.round((snap.ry + snap.rh) * h).toFloat()
+            return RectF(l, t, r, b)
+        }
+        val a = refPx(snap.roiA, w, h) ?: return null
+        val b = refPx(snap.roiB, w, h) ?: return null
+        return RectF(min(a.first, b.first), min(a.second, b.second), max(a.first, b.first), max(a.second, b.second))
+    }
+
+    private fun refPx(ref: String, w: Float, h: Float): Pair<Float, Float>? {
+        PointRefs.parseAbs(ref)?.let { id ->
+            val p = overlay.flow.points.firstOrNull { it.id == id } ?: return null
+            return p.x * w to p.y * h
+        }
+        val rel = PointRefs.parseRel(ref) ?: return null
+        val owner = overlay.flow.snapshots.firstOrNull { it.id == rel.first } ?: return null
+        val rp = owner.rel(rel.second) ?: return null
+        return ((owner.tx + owner.tw / 2f) * w + rp.dx) to ((owner.ty + owner.th / 2f) * h + rp.dy)
+    }
+
     private data class SampleHit(val mode: Int, val corner: Int)
 
     private fun sampleHit(x: Float, y: Float, w: Float, h: Float): SampleHit? {
@@ -1432,6 +2058,13 @@ class EditLayerView(
         val cs = listOf(l to t, rr to t, l to b, rr to b)
         for (k in 0..3) if (dist(x, y, cs[k].first, cs[k].second) < 26f * dp) return SampleHit(2, k)
         if (x >= l && x <= rr && y >= t && y <= b) return SampleHit(1, 0)
+        return null
+    }
+
+    private fun roiHit(x: Float, y: Float, roi: RectF): SampleHit? {
+        val cs = listOf(roi.left to roi.top, roi.right to roi.top, roi.left to roi.bottom, roi.right to roi.bottom)
+        for (k in 0..3) if (dist(x, y, cs[k].first, cs[k].second) < 26f * dp) return SampleHit(5, k)
+        if (x >= roi.left && x <= roi.right && y >= roi.top && y <= roi.bottom) return SampleHit(4, 0)
         return null
     }
 
@@ -1446,6 +2079,69 @@ class EditLayerView(
         when (e.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 mode = 0; moved = false; fwdTracking = false
+                if (overlay.deleteMode) {
+                    val snap = overlay.previewSnapshot()
+                    if (snap != null) {
+                        val cx = (snap.tx + snap.tw / 2f) * w; val cy = (snap.ty + snap.th / 2f) * h
+                        for (i in snap.rels.indices.reversed()) {
+                            val rp = snap.rels[i]
+                            if (dist(x, y, cx + rp.dx, cy + rp.dy) < 30f * dp) {
+                                overlay.deleteRel(snap, rp)
+                                return true
+                            }
+                        }
+                    }
+                    val comps = overlay.flow.points
+                    for (i in comps.indices.reversed()) {
+                        val p = comps[i]
+                        if (dist(x, y, p.x * w, p.y * h) < 30f * dp) {
+                            overlay.deletePoint(p)
+                            return true
+                        }
+                    }
+                    return true
+                }
+                val snap = overlay.previewSnapshot()
+                // 命中相对锚点（橙色，后添加的在上）
+                if (snap != null) {
+                    val cx = (snap.tx + snap.tw / 2f) * w; val cy = (snap.ty + snap.th / 2f) * h
+                    var hitRel: RelPoint? = null
+                    for (i in snap.rels.indices.reversed()) {
+                        val rp = snap.rels[i]
+                        if (dist(x, y, cx + rp.dx, cy + rp.dy) < 30f * dp) { hitRel = rp; break }
+                    }
+                    if (hitRel != null) {
+                        relWasSelected = hitRel.id == selectedRelId
+                        selectedRelId = hitRel.id
+                        selectedPointId = null
+                        relDownX = hitRel.dx; relDownY = hitRel.dy
+                        downX = x; downY = y
+                        mode = 6
+                        overlay.beginDragUndo()
+                        invalidate()
+                        return true
+                    }
+                }
+                // 命中坐标点（后添加的在上）
+                val comps = overlay.flow.points
+                var hit: Point? = null
+                for (i in comps.indices.reversed()) {
+                    val p = comps[i]
+                    if (dist(x, y, p.x * w, p.y * h) < 30f * dp) { hit = p; break }
+                }
+                if (hit != null) {
+                    pointWasSelected = hit.id == selectedPointId
+                    selectedPointId = hit.id
+                    selectedRelId = null
+                    pX0 = hit.x; pY0 = hit.y
+                    downX = x; downY = y
+                    mode = 3
+                    overlay.beginDragUndo()
+                    overlay.onSelect()
+                    invalidate()
+                    return true
+                }
+                // 采样中：点优先，未命中点再拖采样框
                 if (overlay.tempSampleActive) {
                     val sh = sampleHit(x, y, w, h)
                     if (sh != null) {
@@ -1458,25 +2154,21 @@ class EditLayerView(
                     invalidate()
                     return true
                 }
-                // 命中坐标点（后添加的在上）
-                val comps = overlay.flow.points
-                var hit: Point? = null
-                for (i in comps.indices.reversed()) {
-                    val p = comps[i]
-                    if (dist(x, y, p.x * w, p.y * h) < 30f * dp) { hit = p; break }
+                // 命中检测范围蓝框（仅固定框可拖）
+                if (snap != null && !snap.roiBound) {
+                    val roi = roiRectPx(snap, w, h)
+                    val rh = if (roi != null) roiHit(x, y, roi) else null
+                    if (roi != null && rh != null) {
+                        rL0 = roi.left; rT0 = roi.top; rR0 = roi.right; rB0 = roi.bottom
+                        downX = x; downY = y
+                        mode = rh.mode; corner = rh.corner
+                        overlay.beginDragUndo()
+                        return true
+                    }
                 }
-                if (hit != null) {
-                    selectedPointId = hit.id
-                    pX0 = hit.x; pY0 = hit.y
-                    downX = x; downY = y
-                    mode = 3
-                    overlay.beginDragUndo()
-                    overlay.onSelect()
-                    invalidate()
-                    return true
-                }
-                if (selectedPointId != null) {
+                if (selectedPointId != null || selectedRelId != null) {
                     selectedPointId = null
+                    selectedRelId = null
                     invalidate()
                     return true
                 }
@@ -1520,6 +2212,40 @@ class EditLayerView(
                         p.x = clamp(pX0 + dxPx / w, 0f, 1f)
                         p.y = clamp(pY0 + dyPx / h, 0f, 1f)
                     }
+                    4 -> {
+                        val snap = overlay.previewSnapshot() ?: return true
+                        val wInt = Math.round(rR0 - rL0)
+                        val hInt = Math.round(rB0 - rT0)
+                        val nl = Math.round(clamp(rL0 + dxPx, 0f, (w - wInt).coerceAtLeast(0f)))
+                        val nt = Math.round(clamp(rT0 + dyPx, 0f, (h - hInt).coerceAtLeast(0f)))
+                        snap.rx = nl / w; snap.ry = nt / h
+                        snap.rw = wInt / w; snap.rh = hInt / h
+                    }
+                    5 -> {
+                        val snap = overlay.previewSnapshot() ?: return true
+                        var l = rL0; var t = rT0; var r = rR0; var b = rB0
+                        when (corner) {
+                            0 -> { l = rL0 + dxPx; t = rT0 + dyPx }
+                            1 -> { r = rR0 + dxPx; t = rT0 + dyPx }
+                            2 -> { l = rL0 + dxPx; b = rB0 + dyPx }
+                            3 -> { r = rR0 + dxPx; b = rB0 + dyPx }
+                        }
+                        val li = Math.round(clamp(l, 0f, w))
+                        val ti = Math.round(clamp(t, 0f, h))
+                        val ri = Math.round(clamp(r, 0f, w))
+                        val bi = Math.round(clamp(b, 0f, h))
+                        if (ri - li >= 16f * dp && bi - ti >= 16f * dp) {
+                            snap.rx = li / w; snap.ry = ti / h
+                            snap.rw = (ri - li) / w; snap.rh = (bi - ti) / h
+                        }
+                    }
+                    6 -> {
+                        val snap = overlay.previewSnapshot() ?: return true
+                        val rp = snap.rels.firstOrNull { it.id == selectedRelId } ?: return true
+                        val cx = (snap.tx + snap.tw / 2f) * w; val cy = (snap.ty + snap.th / 2f) * h
+                        rp.dx = clamp(relDownX + dxPx, -cx, w - cx)
+                        rp.dy = clamp(relDownY + dyPx, -cy, h - cy)
+                    }
                 }
                 invalidate()
                 overlay.onChanged()
@@ -1542,7 +2268,20 @@ class EditLayerView(
                         overlay.scheduleSave()
                     } else {
                         overlay.cancelDragUndo()
-                        if (p != null && e.actionMasked == MotionEvent.ACTION_UP) overlay.openPointEditor(p)
+                        if (p != null && pointWasSelected && e.actionMasked == MotionEvent.ACTION_UP) overlay.openPointEditor(p)
+                    }
+                    mode = 0
+                    return true
+                }
+                if (mode == 6) {
+                    val snap = overlay.previewSnapshot()
+                    val rp = snap?.rels?.firstOrNull { it.id == selectedRelId }
+                    if (moved) {
+                        overlay.endDragUndo()
+                        overlay.scheduleSave()
+                    } else {
+                        overlay.cancelDragUndo()
+                        if (snap != null && rp != null && relWasSelected && e.actionMasked == MotionEvent.ACTION_UP) overlay.openRelEditor(snap, rp)
                     }
                     mode = 0
                     return true

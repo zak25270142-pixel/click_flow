@@ -38,6 +38,8 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlin.coroutines.resume
 import kotlin.math.abs
@@ -88,20 +90,25 @@ class ClickFlowService : AccessibilityService() {
     private var runner: FlowRunner? = null
     private val logs = ArrayDeque<String>()
     private var grabber: ProjectionGrabber? = null
-    private var previewView: View? = null
-    private var previewWanted = false
+    @Volatile
+    private var previewView: LayoutPreviewView? = null
+    /** 全局眼睛状态：true=睁眼（显示标记层：主条=只读布局预览，编辑态=编辑画布可见），false=闭眼 */
+    private var eyeOpen = false
     /** 当前在前台的自家页面（Activity 实例作 token）；只要非空就暂不挂预览层 */
     private val ownUiTokens = HashSet<Any>()
 
     @Volatile
     private var captureError: String? = null
+    /** 无障碍 takeScreenshot 全局节流：系统限制约 333ms 一次，过密会直接返回失败 */
+    private val shotLock = Mutex()
+    private var lastShotAt = 0L
 
     @Volatile
     private var running = false
     val isRunning: Boolean get() = running
     val isBarVisible: Boolean get() = barWindowShown
     val isEditing: Boolean get() = edit?.isShowing == true
-    val isLayoutPreviewOn: Boolean get() = previewWanted
+    val isLayoutPreviewOn: Boolean get() = eyeOpen
 
     override fun onServiceConnected() {
         super.onServiceConnected()
@@ -142,7 +149,7 @@ class ClickFlowService : AccessibilityService() {
         runner?.stopNow()
         runner = null
         running = false
-        previewWanted = false
+        eyeOpen = false
         detachPreview()
         ownUiTokens.clear()
         closeSession()
@@ -168,34 +175,51 @@ class ClickFlowService : AccessibilityService() {
             detachPreview()
         } else {
             ownUiTokens.remove(token)
-            if (ownUiTokens.isEmpty() && previewWanted && !running && !isEditing) attachPreview()
+            if (ownUiTokens.isEmpty() && eyeOpen && !isEditing) attachPreview()
         }
     }
 
-    fun setLayoutPreview(on: Boolean) {
-        previewWanted = on
-        if (on) {
-            if (ownUiTokens.isEmpty() && !running && !isEditing) attachPreview() else detachPreview()
+    /** 全局眼睛状态切换：主条=布局预览开关，编辑态=编辑画布显示/隐藏（穿透） */
+    private fun setEyeOpen(on: Boolean) {
+        eyeOpen = on
+        if (editContent != null) {
+            edit?.applyEyeVisible(on)
         } else {
-            detachPreview()
+            applyPreview()
         }
         updateEyeIcon()
         notifyState()
     }
 
-    /** 悬浮条上的眼睛按钮：睁眼 = 已开启布局预览，闭眼 = 关闭（只用图标形态区分，不靠颜色） */
-    private fun updateEyeIcon() {
-        if (editContent != null) return // 编辑态由 setEditEyeIcon 管，别用预览状态覆盖
-        val v = eyeBtn ?: return
-        v.post {
-            v.setImageResource(if (previewWanted) R.drawable.ic_eye_open else R.drawable.ic_eye_closed)
-        }
+    /** 供编辑层在进入快照可视化等场景下把眼睛掰到睁眼 */
+    fun setEyeVisible(visible: Boolean) {
+        if (eyeOpen != visible) setEyeOpen(visible)
     }
 
-    /** 编辑态同一颗眼睛的图标：隐藏编辑层=闭眼，显示=睁眼 */
-    fun setEditEyeIcon(hidden: Boolean) {
+    private fun toggleEye() { setEyeOpen(!eyeOpen) }
+
+    private fun applyPreview() {
+        if (eyeOpen && ownUiTokens.isEmpty() && !isEditing) attachPreview() else detachPreview()
+    }
+
+    /** 运行时可视化：点击位置高亮 0.1s */
+    fun flashTap(x: Float, y: Float) {
+        val v = previewView ?: return
+        v.post { v.flashTap(x, y) }
+    }
+
+    /** 运行时可视化：识别命中画绿色虚线框 / 未命中在查找范围中心打 X，均 0.1s；同帧结果一起显示 */
+    fun flashLocate(found: Boolean, left: Int, top: Int, w: Int, h: Int, roi: Rect, frameSeq: Int) {
+        val v = previewView ?: return
+        v.post { v.flashLocate(found, left, top, w, h, roi, frameSeq) }
+    }
+
+    /** 悬浮条上的眼睛按钮：睁眼 = 显示标记层，闭眼 = 隐藏（全局统一状态，只用图标形态区分） */
+    private fun updateEyeIcon() {
         val v = eyeBtn ?: return
-        v.post { v.setImageResource(if (hidden) R.drawable.ic_eye_closed else R.drawable.ic_eye_open) }
+        v.post {
+            v.setImageResource(if (eyeOpen) R.drawable.ic_eye_open else R.drawable.ic_eye_closed)
+        }
     }
 
     /** 进入编辑：把主条上这唯一一颗眼睛 View 原样挪进编辑按钮容器（不是再造一份） */
@@ -203,12 +227,8 @@ class ClickFlowService : AccessibilityService() {
         val eye = eyeBtn ?: return
         try { (eye.parent as? android.view.ViewGroup)?.removeView(eye) } catch (_: Throwable) {}
         eye.visibility = View.VISIBLE
-        eye.setImageResource(R.drawable.ic_eye_open)
+        eye.setImageResource(if (eyeOpen) R.drawable.ic_eye_open else R.drawable.ic_eye_closed)
         content.addView(eye)
-    }
-
-    private fun toggleLayoutPreview() {
-        setLayoutPreview(!previewWanted)
     }
 
     /** 悬浮条「存档」按钮：直接打开独立存档页（新建 / 读档 / 换档 / 删除） */
@@ -339,9 +359,7 @@ class ClickFlowService : AccessibilityService() {
             scaleType = ImageView.ScaleType.FIT_CENTER
             setPadding(px(6), px(6), px(6), px(6))
             layoutParams = LinearLayout.LayoutParams(px(38), px(38)).apply { topMargin = px(2); bottomMargin = px(2) }
-            setOnClickListener {
-                if (editContent != null) this@ClickFlowService.edit?.toggleLayerHidden() else toggleLayoutPreview()
-            }
+            setOnClickListener { toggleEye() }
         }
         val close = BarUi.textItem(this, "关闭", hPadDp = 12, vPadDp = 11) { closeFlow() }
         eyeBtn = eye
@@ -571,10 +589,8 @@ class ClickFlowService : AccessibilityService() {
      */
     private fun closeSession() {
         stopRunSilently()
-        if (previewWanted || previewView != null) {
-            previewWanted = false
-            detachPreview()
-        }
+        eyeOpen = false
+        detachPreview()
         edit?.onSessionClosed()
         edit = null
         canvasView?.let { try { wm?.removeView(it) } catch (_: Throwable) {} }
@@ -596,11 +612,9 @@ class ClickFlowService : AccessibilityService() {
     /** 首页「开始」：切到空档（未保存、未绑定存档），并弹出悬浮球 */
     fun startFreshSession() {
         stopRunSilently()
-        if (previewWanted) {
-            previewWanted = false
-            detachPreview()
-            updateEyeIcon()
-        }
+        eyeOpen = false
+        detachPreview()
+        updateEyeIcon()
         try { if (edit?.isShowing == true) edit?.hide() } catch (_: Throwable) {}
         store.newBlankWorking()
         if (!sessionActive) createSession()
@@ -610,11 +624,6 @@ class ClickFlowService : AccessibilityService() {
 
     /** 悬浮条「关闭」：正在运行则停止，卸载脚本并关闭悬浮球（画布+条一起销毁）；不保存、不存档 */
     private fun closeFlow() {
-        if (previewWanted) {
-            previewWanted = false
-            detachPreview()
-            updateEyeIcon()
-        }
         closeSession()
     }
 
@@ -705,6 +714,7 @@ class ClickFlowService : AccessibilityService() {
      */
     fun enterEditMode(content: LinearLayout): Boolean {
         if (!sessionActive) createSession()
+        detachPreview()
         showBarWindow()
         val bar = barView as? LinearLayout ?: return false
         editContent?.let { old -> try { bar.removeView(old) } catch (_: Throwable) {} }
@@ -747,6 +757,7 @@ class ClickFlowService : AccessibilityService() {
         editBarCollapsed = false
         updateEyeIcon()
         disableCanvas()
+        applyPreview()
     }
 
     private fun setToggleIcon(run: Boolean) {
@@ -776,12 +787,7 @@ class ClickFlowService : AccessibilityService() {
             toast("正在编辑中，先点「完成」或「退出」")
             return
         }
-        // 运行时不叠加预览层，避免标记被截进画面干扰比对
-        if (previewWanted) {
-            previewWanted = false
-            detachPreview()
-            updateEyeIcon()
-        }
+        // 眼睛睁着时预览层随运行保留（标记像素由 maskedRects 从模板查找中剔除，不干扰识别）
         running = true
         setToggleIcon(true)
         notifyState()
@@ -792,6 +798,7 @@ class ClickFlowService : AccessibilityService() {
             override fun onRunning(run: Boolean) {
                 running = run
                 setToggleIcon(run)
+                if (!run) uiHandler.post { applyPreview() }
                 notifyState()
             }
             override fun onActive(compId: String?) {}
@@ -816,11 +823,7 @@ class ClickFlowService : AccessibilityService() {
             return
         }
         if (edit?.isShowing == true) return
-        if (previewWanted) {
-            previewWanted = false
-            detachPreview()
-            updateEyeIcon()
-        }
+        detachPreview()
         val ax = barParams?.x ?: getSharedPreferences("cf_ui", MODE_PRIVATE).getInt("bar_x", BarUi.px(this, 8))
         val ay = barParams?.y ?: getSharedPreferences("cf_ui", MODE_PRIVATE).getInt("bar_y", BarUi.px(this, 220))
         val acx = ax + (barView?.width ?: 0) / 2
@@ -859,11 +862,6 @@ class ClickFlowService : AccessibilityService() {
         editReturnAnchor = null
         if (a != null) {
             try {
-                if (previewWanted) {
-                    previewWanted = false
-                    detachPreview()
-                    updateEyeIcon()
-                }
                 if (edit?.isShowing != true) {
                     if (edit == null) edit = EditOverlay(this, store)
                     edit!!.show(a.first, a.second, a.third)
@@ -927,6 +925,7 @@ class ClickFlowService : AccessibilityService() {
         if (barWindowShown && v != null && p != null && v.width > 0 && v.height > 0) {
             out.add(Rect(p.x, p.y, p.x + v.width, p.y + v.height))
         }
+        previewView?.let { out.addAll(it.maskedRects()) }
         return out
     }
 
@@ -1006,12 +1005,34 @@ class ClickFlowService : AccessibilityService() {
      *  - Android 8~10：MediaProjection（需在主页先点「授权截图」）
      * 返回软件 ARGB_8888 Bitmap；失败返回 null，原因见 captureFailReason()。
      */
-    suspend fun capture(): Bitmap? {
+    suspend fun capture(timeoutMs: Long = 0L): Bitmap? {
         captureError = null
+        val startAt = SystemClock.uptimeMillis()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            val b = captureAccessibility()
-            if (b != null) return b
-            captureError = "无障碍截图返回空"
+            shotLock.withLock {
+                while (true) {
+                    val wait = 350L - (SystemClock.uptimeMillis() - lastShotAt)
+                    if (wait > 0) delay(wait)
+                    lastShotAt = SystemClock.uptimeMillis()
+                    val r = captureAccessibilityRaw()
+                    if (r.first != null) return r.first!!
+                    val code = r.second
+                    captureError = if (code != 0) "无障碍截图失败（code=$code），等待重试" else "无障碍截图返回空，等待重试"
+                    // 非限流类失败且已授权投影时，顺手试一次投影取帧
+                    if (code != 3) {
+                        val g = grabber
+                        if (g != null && g.isReady) {
+                            val p = withContext(Dispatchers.IO) { g.grab() }
+                            if (p != null) return p
+                        }
+                    }
+                    if (timeoutMs > 0L && SystemClock.uptimeMillis() - startAt >= timeoutMs) {
+                        captureError = "等待截图超时"
+                        return null
+                    }
+                    delay(350)
+                }
+            }
         }
         val g = grabber
         if (g != null && g.isReady) {
@@ -1024,10 +1045,10 @@ class ClickFlowService : AccessibilityService() {
         return null
     }
 
-    /** 无障碍 takeScreenshot（Android 11+）。挂起直到回调返回，返回软件位图或 null。 */
+    /** 无障碍 takeScreenshot（Android 11+）：挂起到回调返回 (位图, 错误码)，失败位图为 null。 */
     @SuppressLint("NewApi")
-    private suspend fun captureAccessibility(): Bitmap? {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return null
+    private suspend fun captureAccessibilityRaw(): Pair<Bitmap?, Int> {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return null to -1
         return try {
             suspendCancellableCoroutine { cont ->
                 val cb = object : AccessibilityService.TakeScreenshotCallback {
@@ -1043,17 +1064,17 @@ class ClickFlowService : AccessibilityService() {
                             }
                         } catch (_: Throwable) {
                         }
-                        if (cont.isActive) cont.resume(bmp)
+                        if (cont.isActive) cont.resume(bmp to 0)
                     }
 
                     override fun onFailure(errorCode: Int) {
-                        if (cont.isActive) cont.resume(null)
+                        if (cont.isActive) cont.resume(null to errorCode)
                     }
                 }
                 takeScreenshot(Display.DEFAULT_DISPLAY, mainExecutor, cb)
             }
         } catch (t: Throwable) {
-            null
+            null to -2
         }
     }
 
@@ -1104,6 +1125,25 @@ class ClickFlowService : AccessibilityService() {
             val stroke = GestureDescription.StrokeDescription(path, 0, holdMs.coerceAtLeast(1L))
             val gesture = GestureDescription.Builder().addStroke(stroke).build()
             dispatchGesture(gesture, null, null)
+        } catch (t: Throwable) {
+            false
+        }
+    }
+
+    /** 同时点多处：把多个点按笔（每笔一条路径）放进同一次手势，同时按下/抬起 */
+    fun tapMany(points: List<Triple<Float, Float, Long>>): Boolean {
+        if (points.isEmpty()) return false
+        if (points.size == 1) {
+            val p = points[0]
+            return tap(p.first, p.second, p.third)
+        }
+        return try {
+            val b = GestureDescription.Builder()
+            for ((x, y, holdMs) in points) {
+                val path = Path().apply { moveTo(x, y) }
+                b.addStroke(GestureDescription.StrokeDescription(path, 0, holdMs.coerceAtLeast(1L)))
+            }
+            dispatchGesture(b.build(), null, null)
         } catch (t: Throwable) {
             false
         }

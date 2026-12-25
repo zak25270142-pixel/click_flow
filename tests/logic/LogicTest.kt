@@ -40,6 +40,11 @@ fun main() {
     check("可以移走 elif（if 后直接 else 仍合法）", CardRules.removalOk(r1, 1))
     check("可以移走 else", CardRules.removalOk(r1, 2))
     check("孤立的 elif 可直接移走", CardRules.removalOk(cards("elif", "delay"), 0))
+    check("if 紧跟在上一条链后也不能移走（会吞掉后续 elif/else）", !CardRules.removalOk(cards("if", "elif", "if", "elif", "else"), 2))
+    check("if 紧跟 if 后也不能移走（后续 else 会并到前一条链）", !CardRules.removalOk(cards("if", "if", "else"), 1))
+    check("链中间的 elif 可以移走", CardRules.removalOk(cards("if", "elif", "elif", "else"), 2))
+    check("链头 if 后面不是分支尾时可移走", CardRules.removalOk(cards("if", "delay"), 0))
+    check("新链 elif 后面不是分支尾时可移走", CardRules.removalOk(cards("if", "elif", "delay"), 1))
 
     // ---------- 不能拖进自身后代 ----------
     val w = Card(type = "while")
@@ -105,6 +110,7 @@ fun main() {
     val dw = CardRules.defaultCard("while", f3)
     val du = CardRules.defaultCard("delayUntil", f3)
     check("tap 默认取第一个点 dur40", dt.ptA == PointRefs.abs("p1") && dt.dur == 40)
+    check("tap 默认阻塞", dt.blocking)
     check("drag 默认两点 dur300", dd.ptA == PointRefs.abs("p1") && dd.ptB == PointRefs.abs("p2") && dd.dur == 300)
     check("elif 默认绑第一个快照", di.snapId == "s1")
     check("while 默认全空 while1", dw.snapId.isEmpty() && dw.maxRounds == 0 && dw.maxTimeMs == 0 && dw.intervalMs == 0)

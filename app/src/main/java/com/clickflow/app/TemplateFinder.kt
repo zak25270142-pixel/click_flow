@@ -123,6 +123,22 @@ class TemplateFinder(private val frame: Bitmap) {
         val y1 = min(height - th, roi.bottom - th)
         if (x1 < x0 || y1 < y0) return null
 
+        // 遮罩转整屏布尔网格：每像素 O(1) 判断（预览层标记多，逐矩形遍历会拖垮查找）
+        val maskGrid: BooleanArray? = if (masks.isEmpty()) null else {
+            val g = BooleanArray(width * height)
+            for (m in masks) {
+                val ml = max(0, m.left)
+                val mt = max(0, m.top)
+                val mr = min(width, m.right)
+                val mb = min(height, m.bottom)
+                for (y in mt until mb) {
+                    val row = y * width
+                    for (x in ml until mr) g[row + x] = true
+                }
+            }
+            g
+        }
+
         // ---- 模板灰度金字塔 ----
         val tpix = IntArray(tw * th)
         tpl.getPixels(tpix, 0, tw, 0, 0, tw, th)
@@ -239,9 +255,10 @@ class TemplateFinder(private val frame: Bitmap) {
                         for (yy in 0 until tH) {
                             val base = (cy + yy) * cw + cx
                             val sy = by0 + yy * S
+                            val mrow = sy * width
                             for (xx in 0 until tW) {
                                 val tv = tt[ti++]
-                                if (isMasked(bx0 + xx * S, sy, masks)) continue
+                                if (maskGrid != null && maskGrid[mrow + bx0 + xx * S]) continue
                                 diff += kotlin.math.abs(cg[base + xx] - tv)
                                 cnt++
                             }
@@ -254,9 +271,10 @@ class TemplateFinder(private val frame: Bitmap) {
                         for (yy in 0 until tH) {
                             val base = (cy + yy) * cw + cx
                             val sy = by0 + yy * S
+                            val mrow = sy * width
                             for (xx in 0 until tW) {
                                 val tv = tt[ti++].toDouble()
-                                if (isMasked(bx0 + xx * S, sy, masks)) continue
+                                if (maskGrid != null && maskGrid[mrow + bx0 + xx * S]) continue
                                 val a = cg[base + xx].toDouble()
                                 s1 += a; s2 += a * a; t1 += tv; t2 += tv * tv; sft += a * tv
                                 cnt++
@@ -367,7 +385,7 @@ class TemplateFinder(private val frame: Bitmap) {
                         val fpl = nlx * scale
                         val fpt = nly * scale
                         if (fpl < x0 - margin || fpl > x1 + margin || fpt < y0 - margin || fpt > y1 + margin) continue
-                        val sc = grayScore(l, tg[l], tlw[l], tlh[l], nlx, nly, masks)
+                        val sc = grayScore(l, tg[l], tlw[l], tlh[l], nlx, nly, maskGrid)
                         if (sc > bsc) {
                             bsc = sc
                             bdx = dx
@@ -391,7 +409,7 @@ class TemplateFinder(private val frame: Bitmap) {
                     val ty = estY + dy
                     // 严格限制在 ROI 内（模板必须完整落在比对框里），也不再越出屏幕
                     if (lx < x0 || lx > x1 || ty < y0 || ty > y1) continue
-                    val c = rgbConfidence(tw, th, lx, ty, tpl, masks)
+                    val c = rgbConfidence(tw, th, lx, ty, tpl, maskGrid)
                     if (c > bestConf) {
                         bestConf = c
                         bl = lx
@@ -406,8 +424,8 @@ class TemplateFinder(private val frame: Bitmap) {
         return best
     }
 
-    /** 某级灰度 ZNCC（用于细化，直接逐像素算）；masks 内的像素跳过（与最终 RGB 精验同一口径） */
-    private fun grayScore(l: Int, tg: IntArray, tw: Int, th: Int, lx: Int, ly: Int, masks: List<Rect>): Float {
+    /** 某级灰度 ZNCC（用于细化，直接逐像素算）；maskGrid 内的像素跳过（与最终 RGB 精验同一口径） */
+    private fun grayScore(l: Int, tg: IntArray, tw: Int, th: Int, lx: Int, ly: Int, maskGrid: BooleanArray?): Float {
         val w = gw[l]
         val h = gh[l]
         if (lx < 0 || ly < 0 || lx > w - tw || ly > h - th) return -2f
@@ -425,8 +443,9 @@ class TemplateFinder(private val frame: Bitmap) {
             val base = (ly + y) * w + lx
             val tb = y * tw
             val sy = by0 + y * scale
+            val mrow = sy * width
             for (x in 0 until tw) {
-                if (masks.isNotEmpty() && isMasked(bx0 + x * scale, sy, masks)) continue
+                if (maskGrid != null && maskGrid[mrow + bx0 + x * scale]) continue
                 val a = f[base + x].toDouble()
                 val b = tg[tb + x].toDouble()
                 sf += a; sf2 += a * a; st += b; st2 += b * b; sft += a * b
@@ -446,7 +465,7 @@ class TemplateFinder(private val frame: Bitmap) {
      * RGB 三通道零均值归一化互相关（与旧 Runner.confidence 完全一致）：
      * 纯色通道不参与；三通道都纯色时退化为平均绝对差。
      */
-    private fun rgbConfidence(w: Int, h: Int, left: Int, top: Int, tpl: Bitmap, masks: List<Rect>): Float {
+    private fun rgbConfidence(w: Int, h: Int, left: Int, top: Int, tpl: Bitmap, maskGrid: BooleanArray?): Float {
         val sf = DoubleArray(3)
         val st = DoubleArray(3)
         val sff = DoubleArray(3)
@@ -454,16 +473,19 @@ class TemplateFinder(private val frame: Bitmap) {
         val sft = DoubleArray(3)
         var absSum = 0L
         var n = 0L
-        val frow = IntArray(w)
-        val trow = IntArray(w)
+        // 一次取整块像素，别按行反复 JNI 调用
+        val fbuf = IntArray(w * h)
+        val tbuf = IntArray(w * h)
+        frame.getPixels(fbuf, 0, w, left, top, w, h)
+        tpl.getPixels(tbuf, 0, w, 0, 0, w, h)
         for (y in 0 until h) {
             val sy = top + y
-            frame.getPixels(frow, 0, w, left, sy, w, 1)
-            tpl.getPixels(trow, 0, w, 0, y, w, 1)
+            val row = y * w
+            val mrow = sy * width + left
             for (x in 0 until w) {
-                if (masks.isNotEmpty() && isMasked(left + x, sy, masks)) continue
-                val a = frow[x]
-                val b = trow[x]
+                if (maskGrid != null && maskGrid[mrow + x]) continue
+                val a = fbuf[row + x]
+                val b = tbuf[row + x]
                 val ar = (a shr 16) and 0xFF
                 val ag = (a shr 8) and 0xFF
                 val ab = a and 0xFF
@@ -493,13 +515,6 @@ class TemplateFinder(private val frame: Bitmap) {
         }
         if (ch == 0) return (1.0 - absSum.toDouble() / (255.0 * nd)).toFloat().coerceIn(0f, 1f)
         return (nccSum / ch).toFloat().coerceIn(0f, 1f)
-    }
-
-    private fun isMasked(x: Int, y: Int, masks: List<Rect>): Boolean {
-        for (m in masks) {
-            if (x >= m.left && x < m.right && y >= m.top && y < m.bottom) return true
-        }
-        return false
     }
 
     companion object {

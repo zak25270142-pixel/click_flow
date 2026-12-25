@@ -442,6 +442,7 @@ class ProgrammingActivity : AppCompatActivity() {
             append("点击［${PointRefs.displayName(flow, c.ptA)}］")
             if (c.dur != 40) append(" · ${c.dur}ms")
             if (c.jitter > 0) append(" · 抖动 ${c.jitter}px")
+            if (!c.blocking) append(" · 不阻塞")
         }
         "drag" -> buildString {
             append("拖动［${PointRefs.displayName(flow, c.ptA)}］->［${PointRefs.displayName(flow, c.ptB)}］")
@@ -769,6 +770,12 @@ class ProgrammingActivity : AppCompatActivity() {
         val (r1, durEt) = fieldRow("持续时间 ms（按住时长，至少 1）", card.dur.toString())
         val (r2, jitEt) = fieldRow("随机抖动半径 px（0 = 不抖）", card.jitter.toString())
         box.addView(r1); box.addView(r2)
+        val swBlock = Switch(this).apply {
+            text = "阻塞（关闭=发出后立即继续，相邻不阻塞点击同时点）"
+            textSize = 13f
+            isChecked = card.blocking
+        }
+        box.addView(swBlock, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(6f) })
         formDialog("点击设置", box, {
             val dur = durEt.text.toString().trim().toIntOrNull()
             val jit = jitEt.text.toString().trim().toIntOrNull() ?: 0
@@ -781,7 +788,7 @@ class ProgrammingActivity : AppCompatActivity() {
         }) {
             val dur = (durEt.text.toString().trim().toIntOrNull() ?: 40).coerceAtLeast(1)
             val jit = (jitEt.text.toString().trim().toIntOrNull() ?: 0).coerceAtLeast(0)
-            card.ptA = sel; card.dur = dur; card.jitter = jit
+            card.ptA = sel; card.dur = dur; card.jitter = jit; card.blocking = swBlock.isChecked
             save(); rebuild()
         }
     }

@@ -2,6 +2,8 @@
 .gradle/
 .kotlin/
 .idea/
+.workbuddy/
+debug/
 *.iml
 local.properties
 app/build/
