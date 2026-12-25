@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">ClickFlow</string>
+    <string name="accessibility_desc">ClickFlow 自动点击服务：用于截屏识别与模拟点击/滑动（仅本机自用）</string>
+</resources>

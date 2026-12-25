@@ -1,0 +1,1130 @@
+package com.clickflow.app
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.accessibilityservice.AccessibilityService
+import android.accessibilityservice.GestureDescription
+import android.annotation.SuppressLint
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.graphics.Bitmap
+import android.graphics.Path
+import android.graphics.PixelFormat
+import android.graphics.Rect
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
+import android.util.Log
+import android.view.Display
+import android.view.Gravity
+import android.view.KeyEvent
+import android.view.MotionEvent
+import android.view.View
+import android.view.ViewConfiguration
+import android.view.WindowManager
+import android.view.accessibility.AccessibilityEvent
+import android.view.accessibility.AccessibilityNodeInfo
+import android.widget.ImageView
+import android.widget.LinearLayout
+import android.widget.TextView
+import android.widget.Toast
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
+import kotlin.coroutines.resume
+import kotlin.math.abs
+
+class ClickFlowService : AccessibilityService() {
+
+    companion object {
+        @Volatile
+        var instance: ClickFlowService? = null
+            private set
+    }
+
+    private var wm: WindowManager? = null
+    private var barView: View? = null
+    private var barParams: WindowManager.LayoutParams? = null
+    private var toggleBtn: BarUi.PlayPauseView? = null
+    private var eyeBtn: ImageView? = null
+    private var barExtras: List<View> = emptyList()
+    /** 主条内容项（▶/编辑/存档/眼睛/关闭）：进入编辑时隐藏，退出编辑时恢复 */
+    private var mainItems: List<View> = emptyList()
+    /** 编辑工具条内容容器：与主条共用同一个窗口 / 胶囊 / 六点柄，只替换内容 */
+    private var editContent: LinearLayout? = null
+    private var barCollapsed = false
+    /** 编辑态单独记收起：点六点柄把编辑按钮收成小贴条（画布仍在），再点恢复；不影响主条持久化的收起态 */
+    private var editBarCollapsed = false
+    private val store: FlowStore by lazy { FlowStore(this) }
+    private val uiHandler = Handler(Looper.getMainLooper())
+    private val stateListeners = ArrayList<() -> Unit>()
+
+    /** 首页等前台页面订阅状态变化：服务端状态一变就推送刷新，不靠慢轮询 */
+    fun addStateListener(l: () -> Unit) { if (!stateListeners.contains(l)) stateListeners.add(l) }
+    fun removeStateListener(l: () -> Unit) { stateListeners.remove(l) }
+    private fun notifyState() {
+        val run = { stateListeners.toList().forEach { try { it() } catch (_: Throwable) {} } }
+        if (Looper.myLooper() == Looper.getMainLooper()) run() else uiHandler.post(run)
+    }
+    private var edit: EditOverlay? = null
+    /** 会话（= 已加载某脚本，含临时空档）：会话期持有画布窗 + 胶囊窗，关闭/卸载时一起销毁 */
+    private var sessionActive = false
+    private var canvasView: EditLayerView? = null
+    private var canvasParams: WindowManager.LayoutParams? = null
+    /** 画布窗期望的“穿透”状态（编辑层眼睛隐藏=true） */
+    private var canvasPassthrough = false
+    /** 空白处转发手势期间临时让画布不可触摸，注入结束恢复 */
+    private var injectBlocked = false
+    private var injectToken = 0
+    private var barWindowShown = false
+    private var runner: FlowRunner? = null
+    private val logs = ArrayDeque<String>()
+    private var grabber: ProjectionGrabber? = null
+    private var previewView: View? = null
+    private var previewWanted = false
+    /** 当前在前台的自家页面（Activity 实例作 token）；只要非空就暂不挂预览层 */
+    private val ownUiTokens = HashSet<Any>()
+
+    @Volatile
+    private var captureError: String? = null
+
+    @Volatile
+    private var running = false
+    val isRunning: Boolean get() = running
+    val isBarVisible: Boolean get() = barWindowShown
+    val isEditing: Boolean get() = edit?.isShowing == true
+    val isLayoutPreviewOn: Boolean get() = previewWanted
+
+    override fun onServiceConnected() {
+        super.onServiceConnected()
+        instance = this
+        wm = getSystemService(WINDOW_SERVICE) as WindowManager
+        // 不自动弹悬浮球：由首页「开始」（空档未保存）或读档后弹出；开启后自动显示也会打扰其他页面
+        toast("ClickFlow 无障碍服务已开启")
+        notifyState()
+    }
+
+    override fun onAccessibilityEvent(event: AccessibilityEvent?) {}
+    override fun onInterrupt() {}
+
+    /** 运行中按音量下键 = 急停（与 AutoJs 脚本版一致）；非运行状态不拦截，交给系统调音量。 */
+    override fun onKeyEvent(event: KeyEvent): Boolean {
+        if (running && event.keyCode == KeyEvent.KEYCODE_VOLUME_DOWN) {
+            if (event.action == KeyEvent.ACTION_DOWN) {
+                runner?.stopNow()
+                notifyState()
+                toast("ClickFlow: 音量下键停止")
+            }
+            return true
+        }
+        return super.onKeyEvent(event)
+    }
+
+    override fun onUnbind(intent: Intent?): Boolean {
+        cleanup()
+        return super.onUnbind(intent)
+    }
+
+    override fun onDestroy() {
+        cleanup()
+        super.onDestroy()
+    }
+
+    private fun cleanup() {
+        runner?.stopNow()
+        runner = null
+        running = false
+        previewWanted = false
+        detachPreview()
+        ownUiTokens.clear()
+        closeSession()
+        edit = null
+        grabber?.stop()
+        notifyState()
+        grabber = null
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            try { stopForeground(STOP_FOREGROUND_REMOVE) } catch (_: Throwable) {}
+        }
+        if (instance === this) instance = null
+    }
+
+    // ---------------- 按钮布局预览（眼睛开关） ----------------
+
+    /**
+     * 自家 Activity 前后台通知（token 用 Activity 实例，可重复调用）：
+     * 自家页面在前台时撤掉预览层（否则盖住自家界面），全部退到后台后若开关仍开着再挂回去。
+     */
+    fun onOwnUi(token: Any, foreground: Boolean) {
+        if (foreground) {
+            ownUiTokens.add(token)
+            detachPreview()
+        } else {
+            ownUiTokens.remove(token)
+            if (ownUiTokens.isEmpty() && previewWanted && !running && !isEditing) attachPreview()
+        }
+    }
+
+    fun setLayoutPreview(on: Boolean) {
+        previewWanted = on
+        if (on) {
+            if (ownUiTokens.isEmpty() && !running && !isEditing) attachPreview() else detachPreview()
+        } else {
+            detachPreview()
+        }
+        updateEyeIcon()
+        notifyState()
+    }
+
+    /** 悬浮条上的眼睛按钮：睁眼 = 已开启布局预览，闭眼 = 关闭（只用图标形态区分，不靠颜色） */
+    private fun updateEyeIcon() {
+        if (editContent != null) return // 编辑态由 setEditEyeIcon 管，别用预览状态覆盖
+        val v = eyeBtn ?: return
+        v.post {
+            v.setImageResource(if (previewWanted) R.drawable.ic_eye_open else R.drawable.ic_eye_closed)
+        }
+    }
+
+    /** 编辑态同一颗眼睛的图标：隐藏编辑层=闭眼，显示=睁眼 */
+    fun setEditEyeIcon(hidden: Boolean) {
+        val v = eyeBtn ?: return
+        v.post { v.setImageResource(if (hidden) R.drawable.ic_eye_closed else R.drawable.ic_eye_open) }
+    }
+
+    /** 进入编辑：把主条上这唯一一颗眼睛 View 原样挪进编辑按钮容器（不是再造一份） */
+    fun moveEyeToEditContent(content: LinearLayout) {
+        val eye = eyeBtn ?: return
+        try { (eye.parent as? android.view.ViewGroup)?.removeView(eye) } catch (_: Throwable) {}
+        eye.visibility = View.VISIBLE
+        eye.setImageResource(R.drawable.ic_eye_open)
+        content.addView(eye)
+    }
+
+    private fun toggleLayoutPreview() {
+        setLayoutPreview(!previewWanted)
+    }
+
+    /** 悬浮条「存档」按钮：直接打开独立存档页（新建 / 读档 / 换档 / 删除） */
+    fun openArchives() {
+        try {
+            startActivity(
+                Intent(this, ArchiveActivity::class.java)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+            )
+        } catch (t: Throwable) {
+            toast("打开存档页失败: ${t.message}")
+        }
+    }
+
+    private fun attachPreview() {
+        if (previewView != null) return
+        val w = wm ?: return
+        try {
+            val v = LayoutPreviewView(this, store.load())
+            val lp = WindowManager.LayoutParams(
+                WindowManager.LayoutParams.MATCH_PARENT,
+                WindowManager.LayoutParams.MATCH_PARENT,
+                WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                    or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+                    or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
+                    or WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                PixelFormat.TRANSLUCENT
+            )
+            lp.gravity = Gravity.TOP or Gravity.START
+            w.addView(v, lp)
+            previewView = v
+        } catch (t: Throwable) {
+            toast("布局预览添加失败: ${t.message}")
+        }
+    }
+
+    private fun detachPreview() {
+        val v = previewView ?: return
+        try { wm?.removeView(v) } catch (_: Throwable) {}
+        previewView = null
+    }
+
+    // ---------------- 悬浮条（无障碍悬浮层，无需 SYSTEM_ALERT_WINDOW） ----------------
+
+    /** 显示悬浮球：未加载脚本时先建会话窗口（全透明画布先加在下、胶囊悬浮条后加在上） */
+    fun showBar() {
+        if (!sessionActive) createSession()
+        showBarWindow()
+    }
+
+    /** 会话 = 已加载脚本：先加全透明画布（平时 1×1 不可触摸），后加胶囊悬浮条（永远压在画布上方） */
+    private fun createSession() {
+        if (sessionActive) return
+        val w = wm ?: return
+        if (edit == null) edit = EditOverlay(this, store)
+        try {
+            val cv = edit!!.createCanvas()
+            val clp = WindowManager.LayoutParams(
+                1, 1,
+                WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                    or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+                    or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
+                    or WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                PixelFormat.TRANSLUCENT
+            )
+            clp.gravity = Gravity.TOP or Gravity.START
+            cv.visibility = View.GONE
+            w.addView(cv, clp)
+            canvasView = cv
+            canvasParams = clp
+        } catch (t: Throwable) {
+            toast("画布悬浮窗添加失败: ${t.message}")
+        }
+        createBarWindow()
+        sessionActive = barView != null
+        notifyState()
+    }
+
+    @SuppressLint("ClickableViewAccessibility")
+    private fun createBarWindow() {
+        if (barView != null) return
+        val w = wm ?: return
+        val dm = resources.displayMetrics
+        val px = { v: Int -> BarUi.px(this, v) }
+
+        val prefs = getSharedPreferences("cf_ui", MODE_PRIVATE)
+        barCollapsed = prefs.getBoolean("bar_collapsed", false)
+
+        val params = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                or WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
+                or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
+                or WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+            PixelFormat.TRANSLUCENT
+        )
+        params.gravity = Gravity.TOP or Gravity.START
+        params.x = prefs.getInt("bar_x", px(8)).coerceIn(0, (dm.widthPixels - px(120)).coerceAtLeast(0))
+        params.y = prefs.getInt("bar_y", px(220)).coerceIn(0, (dm.heightPixels - px(48)).coerceAtLeast(0))
+
+        // 六点拖动柄：点一下收起 / 展开（不需要贴边也能收）
+        val grip = BarUi.grip(this).apply {
+            setOnClickListener {
+                when {
+                    editContent != null -> toggleEditBarCollapsed()
+                    barCollapsed -> expandBar()
+                    else -> collapseBar()
+                }
+            }
+            contentDescription = "收起或展开悬浮条"
+        }
+        val toggle = BarUi.playPause(this, 34).apply {
+            layoutParams = LinearLayout.LayoutParams(px(34), px(34)).apply {
+                topMargin = px(3); bottomMargin = px(3)
+            }
+            setOnClickListener { toggleRun() }
+        }
+        toggleBtn = toggle
+        val edit = BarUi.textItem(this, "编辑", hPadDp = 12, vPadDp = 11) { enterEdit() }
+        val archive = BarUi.textItem(this, "存档", hPadDp = 12, vPadDp = 11) { openArchives() }
+        // 全应用唯一的一颗「眼睛」：主条时切布局预览；进入编辑后同一颗 View 挪进编辑工具条，切换编辑层隐藏/显示
+        val eye = ImageView(this).apply {
+            setImageResource(R.drawable.ic_eye_closed)
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            setPadding(px(6), px(6), px(6), px(6))
+            layoutParams = LinearLayout.LayoutParams(px(38), px(38)).apply { topMargin = px(2); bottomMargin = px(2) }
+            setOnClickListener {
+                if (editContent != null) this@ClickFlowService.edit?.toggleLayerHidden() else toggleLayoutPreview()
+            }
+        }
+        val close = BarUi.textItem(this, "关闭", hPadDp = 12, vPadDp = 11) { closeFlow() }
+        eyeBtn = eye
+        barExtras = listOf(toggle, edit, archive, eye, close)
+        mainItems = barExtras
+
+        val bar = DragBar(this, params).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            setPadding(px(2), px(3), px(2), px(5))
+            background = BarUi.capsule(this@ClickFlowService, 26f)
+            // 竖向 LinearLayout 的默认子布局是 MATCH_PARENT 宽度，会把 编辑/存档 挤成竖排折行，这里显式给 WRAP_CONTENT
+            val wwc = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT)
+            addView(grip, LinearLayout.LayoutParams(wwc))
+            addView(toggle)
+            addView(edit, LinearLayout.LayoutParams(wwc))
+            addView(archive, LinearLayout.LayoutParams(wwc))
+            addView(eye)
+            addView(close, LinearLayout.LayoutParams(wwc))
+            if (barCollapsed) barExtras.forEach { it.visibility = View.GONE }
+        }
+        try {
+            w.addView(bar, params)
+            barView = bar
+            barParams = params
+            barWindowShown = true
+            setToggleIcon(running)
+            updateEyeIcon()
+            if (barCollapsed) {
+                bar.post { clampBar(bar, params) }
+            }
+        } catch (t: Throwable) {
+            toast("悬浮条添加失败: ${t.message}")
+        }
+    }
+
+    private fun saveBarState() {
+        val p = barParams
+        getSharedPreferences("cf_ui", MODE_PRIVATE).edit()
+            .putInt("bar_x", p?.x ?: 0).putInt("bar_y", p?.y ?: 0)
+            .putBoolean("bar_collapsed", barCollapsed)
+            .apply()
+    }
+
+    /** 把悬浮条位置夹在屏幕内并写回 WindowManager（收起/展开后宽高变化时调用） */
+    private fun clampBar(bar: View, lp: WindowManager.LayoutParams) {
+        val dm = resources.displayMetrics
+        val maxX = (dm.widthPixels - bar.width).coerceAtLeast(0)
+        val maxY = (dm.heightPixels - bar.height).coerceAtLeast(0)
+        lp.x = lp.x.coerceIn(0, maxX)
+        lp.y = lp.y.coerceIn(0, maxY)
+        try { wm?.updateViewLayout(bar, lp) } catch (_: Throwable) {}
+    }
+
+    /** 原地收起成只剩拖动柄的小贴条（不要求贴边），保持当前坐标 */
+    private fun collapseBar() {
+        val bar = barView ?: return
+        val lp = barParams ?: return
+        if (barCollapsed) return
+        barCollapsed = true
+        barExtras.forEach { it.visibility = View.GONE }
+        bar.requestLayout()
+        bar.post {
+            clampBar(bar, lp)
+            saveBarState()
+        }
+    }
+
+    private fun expandBar() {
+        val bar = barView ?: return
+        val lp = barParams ?: return
+        if (!barCollapsed) return
+        barCollapsed = false
+        barExtras.forEach { it.visibility = View.VISIBLE }
+        bar.requestLayout()
+        bar.post {
+            clampBar(bar, lp)
+            saveBarState()
+        }
+    }
+
+    /** 编辑态点六点柄：把编辑按钮收起成只剩六点柄的小贴条 / 再点展开（不写主条收起偏好，不销毁会话） */
+    private fun toggleEditBarCollapsed() {
+        val bar = barView ?: return
+        val lp = barParams ?: return
+        val content = editContent ?: return
+        editBarCollapsed = !editBarCollapsed
+        content.visibility = if (editBarCollapsed) View.GONE else View.VISIBLE
+        bar.requestLayout()
+        bar.post { clampBar(bar, lp) }
+    }
+
+    /**
+     * 悬浮条容器：整条任意位置按住拖动（超过 touchSlop 才进入拖动，未超过仍按点击分发给子按钮）。
+     * 贴边放下（28dp 内）自动收起成靠边小贴条；六点拖动柄点一下也能就地收起/展开；
+     * 从收缩态直接往外拖会先展开再跟随手指。位置/收缩状态持久化到 SharedPreferences。
+     */
+    private inner class DragBar(context: Context, private val lp: WindowManager.LayoutParams) : LinearLayout(context) {
+        private var downRawX = 0f
+        private var downRawY = 0f
+        private var startX = 0
+        private var startY = 0
+        private var dragging = false
+        private val slop = ViewConfiguration.get(context).scaledTouchSlop
+
+        override fun onInterceptTouchEvent(ev: MotionEvent): Boolean {
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    downRawX = ev.rawX
+                    downRawY = ev.rawY
+                    startX = lp.x
+                    startY = lp.y
+                    dragging = false
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    if (!dragging && (abs(ev.rawX - downRawX) > slop || abs(ev.rawY - downRawY) > slop)) {
+                        dragging = true
+                        return true
+                    }
+                }
+            }
+            return dragging
+        }
+
+        override fun onTouchEvent(ev: MotionEvent): Boolean {
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    downRawX = ev.rawX
+                    downRawY = ev.rawY
+                    startX = lp.x
+                    startY = lp.y
+                    dragging = false
+                    return true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    if (!dragging && (abs(ev.rawX - downRawX) > slop || abs(ev.rawY - downRawY) > slop)) {
+                        dragging = true
+                    }
+                    if (!dragging) return true
+                    // 收起态拖动保持小贴条，不自动展开；只有点一下才展开
+                    val w = wm ?: return false
+                    val dm = resources.displayMetrics
+                    val maxX = (dm.widthPixels - width).coerceAtLeast(0)
+                    val maxY = (dm.heightPixels - height).coerceAtLeast(0)
+                    lp.x = (startX + (ev.rawX - downRawX)).toInt().coerceIn(0, maxX)
+                    lp.y = (startY + (ev.rawY - downRawY)).toInt().coerceIn(0, maxY)
+                    try { w.updateViewLayout(this, lp) } catch (_: Throwable) {}
+                    return true
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    if (dragging) {
+                        dragging = false
+                        onDrop()
+                        return true
+                    }
+                    if (editContent != null) {
+                        if (editBarCollapsed) toggleEditBarCollapsed()
+                    } else if (barCollapsed) {
+                        expandBar()
+                    }
+                    return true
+                }
+            }
+            return dragging
+        }
+
+        private fun onDrop() {
+            val dm = resources.displayMetrics
+            val th = (28 * dm.density).toInt()
+            val maxX = (dm.widthPixels - width).coerceAtLeast(0)
+            when {
+                lp.x <= th -> dock(0)
+                lp.x >= maxX - th -> dock(1)
+                else -> saveBarState()
+            }
+        }
+
+        private fun dock(side: Int) {
+            if (editContent != null) {
+                editBarCollapsed = true
+                editContent?.visibility = View.GONE
+            } else {
+                barCollapsed = true
+                barExtras.forEach { it.visibility = View.GONE }
+            }
+            requestLayout()
+            post {
+                val dm = resources.displayMetrics
+                lp.x = if (side == 1) (dm.widthPixels - width).coerceAtLeast(0) else 0
+                lp.y = lp.y.coerceIn(0, (dm.heightPixels - height).coerceAtLeast(0))
+                try { wm?.updateViewLayout(this, lp) } catch (_: Throwable) {}
+                saveBarState()
+            }
+        }
+    }
+
+    /** 隐藏悬浮条窗口（不销毁会话：编程页/手动隐藏用；画布和条都保留，再显示时不重建） */
+    fun hideBar() {
+        hideBarWindow()
+    }
+
+    private fun showBarWindow() {
+        val bar = barView ?: run { createBarWindow(); barView } ?: return
+        val lp = barParams ?: return
+        if (barWindowShown) return
+        bar.visibility = View.VISIBLE
+        lp.flags = lp.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
+        barWindowShown = true
+        try { wm?.updateViewLayout(bar, lp) } catch (_: Throwable) {}
+        notifyState()
+    }
+
+    private fun hideBarWindow() {
+        val bar = barView ?: return
+        val lp = barParams ?: return
+        if (!barWindowShown) return
+        bar.visibility = View.INVISIBLE
+        lp.flags = lp.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+        barWindowShown = false
+        try { wm?.updateViewLayout(bar, lp) } catch (_: Throwable) {}
+        notifyState()
+    }
+
+    /**
+     * 结束会话（关闭 = 卸载脚本）：彻底清掉本次会话的所有痕迹——
+     * 停运行、关预览、销毁编辑层/画布窗/胶囊窗、清运行日志，并解除存档绑定 + 清空工作副本（不写回、不新建存档）。
+     */
+    private fun closeSession() {
+        stopRunSilently()
+        if (previewWanted || previewView != null) {
+            previewWanted = false
+            detachPreview()
+        }
+        edit?.onSessionClosed()
+        edit = null
+        canvasView?.let { try { wm?.removeView(it) } catch (_: Throwable) {} }
+        canvasView = null
+        canvasParams = null
+        injectToken++
+        injectBlocked = false
+        canvasPassthrough = false
+        removeBar()
+        editBarCollapsed = false
+        barCollapsed = false
+        synchronized(logs) { logs.clear() }
+        captureError = null
+        try { store.newBlankWorking() } catch (_: Throwable) {}
+        sessionActive = false
+        notifyState()
+    }
+
+    /** 首页「开始」：切到空档（未保存、未绑定存档），并弹出悬浮球 */
+    fun startFreshSession() {
+        stopRunSilently()
+        if (previewWanted) {
+            previewWanted = false
+            detachPreview()
+            updateEyeIcon()
+        }
+        try { if (edit?.isShowing == true) edit?.hide() } catch (_: Throwable) {}
+        store.newBlankWorking()
+        if (!sessionActive) createSession()
+        showBarWindow()
+        notifyState()
+    }
+
+    /** 悬浮条「关闭」：正在运行则停止，卸载脚本并关闭悬浮球（画布+条一起销毁）；不保存、不存档 */
+    private fun closeFlow() {
+        if (previewWanted) {
+            previewWanted = false
+            detachPreview()
+            updateEyeIcon()
+        }
+        closeSession()
+    }
+
+    private fun stopRunSilently() {
+        runner?.stopNow()
+        runner = null
+        running = false
+        setToggleIcon(false)
+        notifyState()
+    }
+
+    private fun removeBar() {
+        val v = barView ?: return
+        try { wm?.removeView(v) } catch (_: Throwable) {}
+        barView = null
+        barParams = null
+        toggleBtn = null
+        eyeBtn = null
+        barExtras = emptyList()
+        mainItems = emptyList()
+        editContent = null
+        barWindowShown = false
+    }
+
+    // ---------------- 编辑态：画布悬浮窗 + 条内换按钮（同窗口、同组件、只换 children） ----------------
+
+    private fun enableCanvas() {
+        val cv = canvasView ?: return
+        val lp = canvasParams ?: return
+        injectToken++
+        injectBlocked = false
+        canvasPassthrough = false
+        cv.visibility = View.VISIBLE
+        lp.width = WindowManager.LayoutParams.MATCH_PARENT
+        lp.height = WindowManager.LayoutParams.MATCH_PARENT
+        lp.x = 0
+        lp.y = 0
+        lp.flags = lp.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
+        try { wm?.updateViewLayout(cv, lp) } catch (_: Throwable) {}
+    }
+
+    private fun disableCanvas() {
+        injectToken++
+        injectBlocked = false
+        canvasPassthrough = false
+        val cv = canvasView ?: return
+        val lp = canvasParams ?: return
+        cv.visibility = View.GONE
+        lp.width = 1
+        lp.height = 1
+        lp.x = 0
+        lp.y = 0
+        lp.flags = lp.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+        try { wm?.updateViewLayout(cv, lp) } catch (_: Throwable) {}
+    }
+
+    /** 截图抓快照时临时隐藏胶囊窗口（不改 barWindowShown，不销毁窗口） */
+    fun setBarOverlayVisible(b: Boolean) {
+        val bar = barView ?: return
+        val lp = barParams ?: return
+        if (!b && !barWindowShown) return
+        bar.visibility = if (b) View.VISIBLE else View.INVISIBLE
+        try { wm?.updateViewLayout(bar, lp) } catch (_: Throwable) {}
+    }
+
+    /** 穿透：编辑画布窗口不拦截触摸（胶囊条窗口独立，仍可点） */
+    fun setCanvasPassthrough(on: Boolean) {
+        canvasPassthrough = on
+        applyCanvasTouch()
+    }
+
+    /** 画布窗实际触摸开关 = 期望穿透（眼睛隐藏） 或 正在注入转发手势的临时屏蔽 */
+    private fun applyCanvasTouch() {
+        val cv = canvasView ?: return
+        val lp = canvasParams ?: return
+        val block = canvasPassthrough || injectBlocked
+        lp.flags = if (block) {
+            lp.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+        } else {
+            lp.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
+        }
+        try { wm?.updateViewLayout(cv, lp) } catch (_: Throwable) {}
+    }
+
+    /**
+     * 进入编辑：显示画布、悬浮条原位把内容换成编辑按钮。
+     * 同一个会话的两个窗口（画布先加在下面、条后加在上面），不 remove/add、不重建；条宽度锁为主条宽度，只长高。
+     */
+    fun enterEditMode(content: LinearLayout): Boolean {
+        if (!sessionActive) createSession()
+        showBarWindow()
+        val bar = barView as? LinearLayout ?: return false
+        editContent?.let { old -> try { bar.removeView(old) } catch (_: Throwable) {} }
+        barCollapsed = false
+        editBarCollapsed = false
+        mainItems.forEach { if (it !== eyeBtn) it.visibility = View.GONE }
+        editContent = content
+        val mainW = if (bar.width > 0) bar.width else 0
+        content.minimumWidth = if (mainW > 0) (mainW - bar.paddingLeft - bar.paddingRight).coerceAtLeast(0) else 0
+        bar.addView(content, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+        bar.requestLayout()
+        enableCanvas()
+        return true
+    }
+
+    /** 退出编辑：摘掉编辑按钮、把同一颗眼睛放回主条原位、恢复主条（同一窗口同宽），画布缩回 1×1 不可触摸 */
+    fun exitEditMode() {
+        val bar = barView as? LinearLayout
+        val eye = eyeBtn
+        editContent?.let { content ->
+            if (eye != null) {
+                try { content.removeView(eye) } catch (_: Throwable) {}
+            }
+            try { bar?.removeView(content) } catch (_: Throwable) {}
+            content.minimumWidth = 0
+            if (eye != null && bar != null) {
+                // 放回「关闭」前面，保持主条原顺序：… 存档 / 眼睛 / 关闭
+                val close = mainItems.lastOrNull()
+                var idx = if (close != null) bar.indexOfChild(close) else -1
+                if (idx < 0) idx = bar.childCount
+                try {
+                    bar.addView(eye, idx, eye.layoutParams ?: LinearLayout.LayoutParams(BarUi.px(this, 38), BarUi.px(this, 38)))
+                } catch (_: Throwable) {}
+            }
+            mainItems.forEach { if (it !== eye) it.visibility = View.VISIBLE }
+            if (barCollapsed) barExtras.forEach { it.visibility = View.GONE } else eye?.visibility = View.VISIBLE
+            bar?.requestLayout()
+        }
+        editContent = null
+        editBarCollapsed = false
+        updateEyeIcon()
+        disableCanvas()
+    }
+
+    private fun setToggleIcon(run: Boolean) {
+        // FlowRunner 的回调可能来自后台协程线程，改 View 必须切回主线程
+        val v = toggleBtn ?: return
+        v.post { v.setRunning(run) }
+    }
+
+    /** 编辑工具条拖动后同步回主悬浮条位置（退出编辑后悬浮条出现在同一锚点） */
+    fun saveBarPosition(x: Int, y: Int) {
+        getSharedPreferences("cf_ui", MODE_PRIVATE).edit()
+            .putInt("bar_x", x).putInt("bar_y", y).apply()
+    }
+
+    private fun toggleRun() {
+        if (running) {
+            runner?.stopNow()
+            notifyState()
+            return
+        }
+        val flow = store.load()
+        if (flow.program.isEmpty()) {
+            toast("流程还是空的：先点「编辑」摆组件，再到编程页加卡片")
+            return
+        }
+        if (edit?.isShowing == true) {
+            toast("正在编辑中，先点「完成」或「退出」")
+            return
+        }
+        // 运行时不叠加预览层，避免标记被截进画面干扰比对
+        if (previewWanted) {
+            previewWanted = false
+            detachPreview()
+            updateEyeIcon()
+        }
+        running = true
+        setToggleIcon(true)
+        notifyState()
+        synchronized(logs) { logs.clear() }
+        logLine("▶ 开始运行：${flow.name}")
+        val r = FlowRunner(this, flow, store, object : FlowRunner.Listener {
+            override fun onLog(line: String) { logLine(line) }
+            override fun onRunning(run: Boolean) {
+                running = run
+                setToggleIcon(run)
+                notifyState()
+            }
+            override fun onActive(compId: String?) {}
+        })
+        runner = r
+        r.start()
+    }
+
+    fun logLine(line: String) {
+        synchronized(logs) {
+            if (logs.size >= 300) logs.removeFirst()
+            logs.addLast(line)
+        }
+        Log.d("ClickFlow", line)
+    }
+
+    fun recentLogs(): List<String> = synchronized(logs) { logs.toList() }
+
+    private fun enterEdit() {
+        if (running) {
+            toast("先按 ⏸ 停止再编辑")
+            return
+        }
+        if (edit?.isShowing == true) return
+        if (previewWanted) {
+            previewWanted = false
+            detachPreview()
+            updateEyeIcon()
+        }
+        val ax = barParams?.x ?: getSharedPreferences("cf_ui", MODE_PRIVATE).getInt("bar_x", BarUi.px(this, 8))
+        val ay = barParams?.y ?: getSharedPreferences("cf_ui", MODE_PRIVATE).getInt("bar_y", BarUi.px(this, 220))
+        val acx = ax + (barView?.width ?: 0) / 2
+        try {
+            if (!sessionActive) createSession()
+            if (edit == null) edit = EditOverlay(this, store)
+            edit!!.show(ax, ay, acx)
+        } catch (t: Throwable) {
+            toast("进入编辑失败: ${t.message}")
+            showBar()
+        }
+    }
+
+    /** 从编辑层「流程」进入编程页时记下编辑工具条锚点，编程页关闭后据此回到编辑页而不是主页 */
+    private var editReturnAnchor: Triple<Int, Int, Int>? = null
+
+    fun openProgramming() {
+        try {
+            startActivity(
+                Intent(this, ProgrammingActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            )
+        } catch (t: Throwable) {
+            toast("打开编程页失败: ${t.message}")
+            showBar()
+        }
+    }
+
+    fun openProgrammingFromEdit(anchorX: Int, anchorY: Int, anchorCenterX: Int) {
+        editReturnAnchor = Triple(anchorX, anchorY, anchorCenterX)
+        openProgramming()
+    }
+
+    /** 编程页关闭：来自编辑层则回到编辑页（保留编辑态），否则照旧显示主悬浮条 */
+    fun onProgrammingClosed() {
+        val a = editReturnAnchor
+        editReturnAnchor = null
+        if (a != null) {
+            try {
+                if (previewWanted) {
+                    previewWanted = false
+                    detachPreview()
+                    updateEyeIcon()
+                }
+                if (edit?.isShowing != true) {
+                    if (edit == null) edit = EditOverlay(this, store)
+                    edit!!.show(a.first, a.second, a.third)
+                }
+                return
+            } catch (t: Throwable) {
+                toast("返回编辑页失败: ${t.message}")
+            }
+        }
+        showBar()
+    }
+
+    /**
+     * 编辑层空白处转发：用无障碍手势把同一起止点的点按/长按/滑动合成发送到底下应用。
+     * 画布窗本身盖在应用上方，所以注入期间先临时把画布窗设为不可触摸（否则手势会又落回自己画布），
+     * 手势完成/取消后恢复画布可触摸；若此时已退出编辑/隐藏则保持不可触摸。
+     */
+    fun dispatchTouch(x1: Float, y1: Float, x2: Float, y2: Float, duration: Long) {
+        if (canvasView == null) return
+        val token = ++injectToken
+        injectBlocked = true
+        applyCanvasTouch()
+        val restored = booleanArrayOf(false)
+        fun finish() {
+            if (restored[0]) return
+            restored[0] = true
+            if (token != injectToken) return
+            injectBlocked = false
+            applyCanvasTouch()
+        }
+        uiHandler.postDelayed({ finish() }, duration.coerceIn(40L, 1500L) + 800L)
+        try {
+            val dx = x2 - x1
+            val dy = y2 - y1
+            val path = Path().apply {
+                moveTo(x1, y1)
+                // 原地点击也需要一小段线段，否则部分系统不认零长度 stroke
+                if (dx * dx + dy * dy < 4f) lineTo(x1 + 0.5f, y1 + 0.5f) else lineTo(x2, y2)
+            }
+            val stroke = GestureDescription.StrokeDescription(path, 0L, duration.coerceIn(40L, 1500L))
+            dispatchGesture(
+                GestureDescription.Builder().addStroke(stroke).build(),
+                object : GestureResultCallback() {
+                    override fun onCompleted(gestureDescription: GestureDescription?) { uiHandler.post { finish() } }
+                    override fun onCancelled(gestureDescription: GestureDescription?) { uiHandler.post { finish() } }
+                },
+                null
+            )
+        } catch (_: Throwable) {
+            finish()
+        }
+    }
+
+    fun toastX(msg: String) = toast(msg)
+
+    /** 当前由本服务绘制、会被截进屏幕的浮层矩形（求置信度时剔除这些像素） */
+    fun maskedRects(): List<Rect> {
+        val out = ArrayList<Rect>()
+        val v = barView
+        val p = barParams
+        if (barWindowShown && v != null && p != null && v.width > 0 && v.height > 0) {
+            out.add(Rect(p.x, p.y, p.x + v.width, p.y + v.height))
+        }
+        return out
+    }
+
+    // ---------------- 设备能力：截图 / 手势 ----------------
+
+    /** 供主页授予 MediaProjection 截图权限（Android 10 及以下唯一通路；11+ 作为后备）。 */
+    fun setProjection(resultCode: Int, data: Intent?) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) ensureForeground()
+        val g = grabber ?: ProjectionGrabber(this).also { grabber = it }
+        val ok = g.start(resultCode, data)
+        if (ok) {
+            captureError = null
+            toast("截图授权成功（MediaProjection，${screenSizeText()}）")
+        } else {
+            captureError = g.error ?: "投影启动失败"
+            toast("截图授权失败: $captureError")
+        }
+        notifyState()
+    }
+
+    fun isProjectionReady(): Boolean = grabber?.isReady == true
+
+    fun captureModeText(): String {
+        val base = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) "无障碍 takeScreenshot（Android 11+）"
+        else "MediaProjection（Android 10 及以下必需）"
+        val p = when {
+            Build.VERSION.SDK_INT < Build.VERSION_CODES.R -> if (isProjectionReady()) "已授权" else "未授权（去点「授权截图」）"
+            isProjectionReady() -> "已授权（备用）"
+            else -> "未授权（不影响 Android 11+）"
+        }
+        return "$base\nMediaProjection：$p"
+    }
+
+    fun captureFailReason(): String = captureError ?: "截图失败"
+
+    @SuppressLint("Deprecation")
+    private fun screenSizeText(): String {
+        val dm = resources.displayMetrics
+        return "${dm.widthPixels}x${dm.heightPixels}"
+    }
+
+    /** 整屏像素尺寸（含状态栏/导航栏，1080×2412）；组件归一化坐标、px 定位、截图裁剪都用它 */
+    fun displaySize(): Pair<Int, Int> {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            try {
+                val b = wm?.currentWindowMetrics?.bounds
+                if (b != null && b.width() > 0 && b.height() > 0) return b.width() to b.height()
+            } catch (_: Throwable) {}
+        }
+        val dm = resources.displayMetrics
+        return dm.widthPixels to dm.heightPixels
+    }
+
+    private fun ensureForeground() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
+        try {
+            val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
+            val chId = "cf_capture"
+            nm.createNotificationChannel(
+                NotificationChannel(chId, "截图通道", NotificationManager.IMPORTANCE_LOW)
+            )
+            val n = Notification.Builder(this, chId)
+                .setSmallIcon(android.R.drawable.ic_menu_camera)
+                .setContentTitle("ClickFlow")
+                .setContentText("截屏授权已连接，用于条件判断")
+                .setOngoing(true)
+                .build()
+            startForeground(9001, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
+        } catch (t: Throwable) {
+            Log.w("ClickFlow", "startForeground 失败: ${t.message}")
+        }
+    }
+
+    /**
+     * 截图统一入口：
+     *  - Android 11+：无障碍 takeScreenshot（失败且已授权投影时回退）
+     *  - Android 8~10：MediaProjection（需在主页先点「授权截图」）
+     * 返回软件 ARGB_8888 Bitmap；失败返回 null，原因见 captureFailReason()。
+     */
+    suspend fun capture(): Bitmap? {
+        captureError = null
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val b = captureAccessibility()
+            if (b != null) return b
+            captureError = "无障碍截图返回空"
+        }
+        val g = grabber
+        if (g != null && g.isReady) {
+            val b = withContext(Dispatchers.IO) { g.grab() }
+            if (b != null) return b
+            captureError = g.error ?: "投影取帧超时"
+        } else if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            captureError = "Android 10 及以下需先到主页点「授权截图」（MediaProjection）"
+        }
+        return null
+    }
+
+    /** 无障碍 takeScreenshot（Android 11+）。挂起直到回调返回，返回软件位图或 null。 */
+    @SuppressLint("NewApi")
+    private suspend fun captureAccessibility(): Bitmap? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return null
+        return try {
+            suspendCancellableCoroutine { cont ->
+                val cb = object : AccessibilityService.TakeScreenshotCallback {
+                    override fun onSuccess(result: AccessibilityService.ScreenshotResult) {
+                        var bmp: Bitmap? = null
+                        try {
+                            val hb = result.hardwareBuffer
+                            try {
+                                val wrapped = Bitmap.wrapHardwareBuffer(hb, null)
+                                bmp = wrapped?.copy(Bitmap.Config.ARGB_8888, false)
+                            } finally {
+                                hb.close()
+                            }
+                        } catch (_: Throwable) {
+                        }
+                        if (cont.isActive) cont.resume(bmp)
+                    }
+
+                    override fun onFailure(errorCode: Int) {
+                        if (cont.isActive) cont.resume(null)
+                    }
+                }
+                takeScreenshot(Display.DEFAULT_DISPLAY, mainExecutor, cb)
+            }
+        } catch (t: Throwable) {
+            null
+        }
+    }
+
+    /** 抓取当前活动窗口的无障碍节点树（文字/描述/ID/坐标）。纯内存读取，不截图。 */
+    @Suppress("DEPRECATION")
+    fun dumpNodes(maxLines: Int = 120): String {
+        val root = rootInActiveWindow ?: return "当前窗口无节点树（rootInActiveWindow 为 null）"
+        val out = StringBuilder()
+        var count = 0
+        fun walk(node: AccessibilityNodeInfo, depth: Int) {
+            if (count >= maxLines) return
+            val text = node.text?.toString() ?: ""
+            val desc = node.contentDescription?.toString() ?: ""
+            val id = node.viewIdResourceName ?: ""
+            val cls = node.className?.toString()?.substringAfterLast('.') ?: ""
+            if (text.isNotEmpty() || desc.isNotEmpty() || node.isClickable) {
+                count++
+                val r = Rect()
+                node.getBoundsInScreen(r)
+                for (i in 0 until minOf(depth, 8)) out.append("  ")
+                if (text.isNotEmpty()) out.append('"').append(text.take(30)).append("\" ")
+                if (desc.isNotEmpty()) out.append("[desc:").append(desc.take(20)).append("] ")
+                out.append(cls)
+                if (id.isNotEmpty()) out.append(" #").append(id.substringAfterLast('/'))
+                out.append(" ").append(r.toShortString())
+                if (node.isClickable) out.append(" clk")
+                out.append("\n")
+            }
+            for (i in 0 until node.childCount) {
+                val ch = node.getChild(i) ?: continue
+                walk(ch, depth + 1)
+                if (count >= maxLines) return
+            }
+        }
+        walk(root, 0)
+        val head = "窗口: ${root.packageName} / ${root.className}\n"
+        return if (count == 0) {
+            head + "节点树为空（页面可能是自绘 / Flutter / 未暴露无障碍节点的 WebView）"
+        } else {
+            head + "共列出 $count 个节点（含文字/描述/可点击）：\n" + out.toString()
+        }
+    }
+
+    /** 在屏幕坐标 (x,y) 处点按，按住 holdMs 毫秒。 */
+    fun tap(x: Float, y: Float, holdMs: Long = 40L): Boolean {
+        return try {
+            val path = Path().apply { moveTo(x, y) }
+            val stroke = GestureDescription.StrokeDescription(path, 0, holdMs.coerceAtLeast(1L))
+            val gesture = GestureDescription.Builder().addStroke(stroke).build()
+            dispatchGesture(gesture, null, null)
+        } catch (t: Throwable) {
+            false
+        }
+    }
+
+    /** 从 (x1,y1) 滑到 (x2,y2)，用时 durMs 毫秒。 */
+    fun swipe(x1: Float, y1: Float, x2: Float, y2: Float, durMs: Long = 300L): Boolean {
+        return try {
+            val path = Path().apply {
+                moveTo(x1, y1)
+                lineTo(x2, y2)
+            }
+            val stroke = GestureDescription.StrokeDescription(path, 0, durMs.coerceAtLeast(1L))
+            val gesture = GestureDescription.Builder().addStroke(stroke).build()
+            dispatchGesture(gesture, null, null)
+        } catch (t: Throwable) {
+            false
+        }
+    }
+
+    private fun toast(msg: String) {
+        Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+    }
+}

@@ -1,0 +1,15 @@
+# Gradle / Kotlin / Android 构建缓存与产物
+.gradle/
+.kotlin/
+.idea/
+*.iml
+local.properties
+app/build/
+build/
+
+# 本地 JVM 逻辑测试编译产物
+tests/logic/out/
+
+# 二进制 APK（由 build-apk.sh 可复现生成）
+*.apk
+dist/

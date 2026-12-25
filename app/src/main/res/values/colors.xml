@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="cf_bg">#F2F4F7</color>
+    <color name="cf_surface">#FFFFFF</color>
+    <color name="cf_primary">#2F6BFF</color>
+    <color name="cf_text">#14181F</color>
+    <color name="cf_text_secondary">#475467</color>
+    <color name="cf_text_muted">#8A94A6</color>
+    <color name="cf_divider">#E4E7EC</color>
+</resources>
