@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.ClickFlow" parent="Theme.Material3.Dark.NoActionBar">
+        <item name="colorPrimary">@color/cf_primary</item>
+        <item name="colorOnPrimary">#FFFFFF</item>
+        <item name="colorPrimaryContainer">@color/cf_primary_soft</item>
+        <item name="colorOnPrimaryContainer">@color/cf_primary_ink</item>
+        <item name="colorSecondaryContainer">#1E293B</item>
+        <item name="colorOnSecondaryContainer">#DBEAFE</item>
+        <item name="android:colorBackground">@color/cf_bg</item>
+        <item name="colorSurface">@color/cf_surface</item>
+        <item name="android:statusBarColor">@color/cf_bg</item>
+        <item name="android:navigationBarColor">@color/cf_bg</item>
+        <item name="android:windowLightStatusBar">false</item>
+    </style>
+
+    <style name="Theme.ClickFlow.Programming" parent="Theme.ClickFlow" />
+</resources>

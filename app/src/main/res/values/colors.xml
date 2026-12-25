@@ -1,10 +1,33 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <color name="cf_bg">#F2F4F7</color>
+    <color name="cf_bg">#EDF1F7</color>
     <color name="cf_surface">#FFFFFF</color>
-    <color name="cf_primary">#2F6BFF</color>
-    <color name="cf_text">#14181F</color>
-    <color name="cf_text_secondary">#475467</color>
-    <color name="cf_text_muted">#8A94A6</color>
-    <color name="cf_divider">#E4E7EC</color>
+    <color name="cf_surface_muted">#F8FAFC</color>
+    <color name="cf_panel">#DAE2EC</color>
+    <color name="cf_primary">#1D4ED8</color>
+    <color name="cf_primary_dark">#1E3A8A</color>
+    <color name="cf_primary_soft">#DBEAFE</color>
+    <color name="cf_primary_ink">#1E3A8A</color>
+    <color name="cf_primary_border">#2563EB</color>
+    <color name="cf_text">#0F172A</color>
+    <color name="cf_text_secondary">#334155</color>
+    <color name="cf_text_muted">#475569</color>
+    <color name="cf_divider">#94A3B8</color>
+    <color name="cf_divider_soft">#CBD5E1</color>
+    <color name="cf_btn_outline_stroke">#475569</color>
+    <color name="cf_disabled_bg">#E2E8F0</color>
+    <color name="cf_disabled_fg">#475569</color>
+    <color name="cf_disabled_stroke">#94A3B8</color>
+    <color name="cf_terminal_bg">#F8FAFC</color>
+    <color name="cf_terminal_text">#1E293B</color>
+    <color name="cf_terminal_border">#94A3B8</color>
+    <color name="cf_success_bg">#DCFCE7</color>
+    <color name="cf_success_fg">#14532D</color>
+    <color name="cf_success_border">#16A34A</color>
+    <color name="cf_warning_bg">#F59E0B</color>
+    <color name="cf_warning_fg">#1C1917</color>
+    <color name="cf_warning_border">#B45309</color>
+    <color name="cf_danger_bg">#FEE2E2</color>
+    <color name="cf_danger_fg">#991B1B</color>
+    <color name="cf_danger_border">#DC2626</color>
 </resources>

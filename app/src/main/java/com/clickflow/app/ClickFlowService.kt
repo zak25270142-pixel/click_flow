@@ -106,6 +106,7 @@ class ClickFlowService : AccessibilityService() {
     @Volatile
     private var running = false
     val isRunning: Boolean get() = running
+    val isSessionActive: Boolean get() = sessionActive
     val isBarVisible: Boolean get() = barWindowShown
     val isEditing: Boolean get() = edit?.isShowing == true
     val isLayoutPreviewOn: Boolean get() = eyeOpen
@@ -314,7 +315,7 @@ class ClickFlowService : AccessibilityService() {
         if (barView != null) return
         val w = wm ?: return
         val dm = resources.displayMetrics
-        val px = { v: Int -> BarUi.px(this, v) }
+        val px = { v: Int -> BarUi.barPx(this, v) }
 
         val prefs = getSharedPreferences("cf_ui", MODE_PRIVATE)
         barCollapsed = prefs.getBoolean("bar_collapsed", false)
@@ -344,40 +345,46 @@ class ClickFlowService : AccessibilityService() {
             }
             contentDescription = "收起或展开悬浮条"
         }
-        val toggle = BarUi.playPause(this, 34).apply {
-            layoutParams = LinearLayout.LayoutParams(px(34), px(34)).apply {
-                topMargin = px(3); bottomMargin = px(3)
+        val toggle = BarUi.playPause(this, 28).apply {
+            layoutParams = LinearLayout.LayoutParams(px(28), px(28)).apply {
+                topMargin = px(2); bottomMargin = px(2)
             }
             setOnClickListener { toggleRun() }
         }
         toggleBtn = toggle
-        val edit = BarUi.textItem(this, "编辑", hPadDp = 12, vPadDp = 11) { enterEdit() }
-        val archive = BarUi.textItem(this, "存档", hPadDp = 12, vPadDp = 11) { openArchives() }
+        val edit = BarUi.textItem(this, "编辑", hPadDp = 7, vPadDp = 6) { enterEdit() }
+        val archive = BarUi.textItem(this, "存档", hPadDp = 7, vPadDp = 6) { openArchives() }
         // 全应用唯一的一颗「眼睛」：主条时切布局预览；进入编辑后同一颗 View 挪进编辑工具条，切换编辑层隐藏/显示
         val eye = ImageView(this).apply {
             setImageResource(R.drawable.ic_eye_closed)
             scaleType = ImageView.ScaleType.FIT_CENTER
-            setPadding(px(6), px(6), px(6), px(6))
-            layoutParams = LinearLayout.LayoutParams(px(38), px(38)).apply { topMargin = px(2); bottomMargin = px(2) }
+            setPadding(px(5), px(5), px(5), px(5))
+            layoutParams = LinearLayout.LayoutParams(px(28), px(28)).apply { topMargin = px(1); bottomMargin = px(1) }
             setOnClickListener { toggleEye() }
         }
-        val close = BarUi.textItem(this, "关闭", hPadDp = 12, vPadDp = 11) { closeFlow() }
+        val div1 = BarUi.divider(this)
+        val div2 = BarUi.divider(this)
+        val close = BarUi.textItem(this, "关闭", hPadDp = 7, vPadDp = 6) { closeFlow() }.apply {
+            setTextColor(BarUi.DANGER_TEXT)
+        }
         eyeBtn = eye
-        barExtras = listOf(toggle, edit, archive, eye, close)
+        barExtras = listOf(toggle, div1, edit, archive, eye, div2, close)
         mainItems = barExtras
 
         val bar = DragBar(this, params).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
-            setPadding(px(2), px(3), px(2), px(5))
-            background = BarUi.capsule(this@ClickFlowService, 26f)
+            setPadding(px(3), px(3), px(3), px(4))
+            background = BarUi.capsule(this@ClickFlowService, 19f)
             // 竖向 LinearLayout 的默认子布局是 MATCH_PARENT 宽度，会把 编辑/存档 挤成竖排折行，这里显式给 WRAP_CONTENT
             val wwc = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT)
             addView(grip, LinearLayout.LayoutParams(wwc))
             addView(toggle)
+            addView(div1)
             addView(edit, LinearLayout.LayoutParams(wwc))
             addView(archive, LinearLayout.LayoutParams(wwc))
             addView(eye)
+            addView(div2)
             addView(close, LinearLayout.LayoutParams(wwc))
             if (barCollapsed) barExtras.forEach { it.visibility = View.GONE }
         }
@@ -648,6 +655,17 @@ class ClickFlowService : AccessibilityService() {
         barWindowShown = false
     }
 
+    /** 设置页修改悬浮球大小后，立即按新尺寸重建悬浮条窗口（若当前正处于会话中） */
+    fun rebuildBarForScale() {
+        if (!sessionActive || barView == null || isEditing) return
+        val wasShown = barWindowShown
+        saveBarState()
+        removeBar()
+        createBarWindow()
+        if (!wasShown) hideBarWindow()
+        notifyState()
+    }
+
     // ---------------- 编辑态：画布悬浮窗 + 条内换按钮（同窗口、同组件、只换 children） ----------------
 
     private fun enableCanvas() {
@@ -746,7 +764,7 @@ class ClickFlowService : AccessibilityService() {
                 var idx = if (close != null) bar.indexOfChild(close) else -1
                 if (idx < 0) idx = bar.childCount
                 try {
-                    bar.addView(eye, idx, eye.layoutParams ?: LinearLayout.LayoutParams(BarUi.px(this, 38), BarUi.px(this, 38)))
+                    bar.addView(eye, idx, eye.layoutParams ?: LinearLayout.LayoutParams(BarUi.barPx(this, 28), BarUi.barPx(this, 28)))
                 } catch (_: Throwable) {}
             }
             mainItems.forEach { if (it !== eye) it.visibility = View.VISIBLE }
@@ -793,9 +811,13 @@ class ClickFlowService : AccessibilityService() {
         notifyState()
         synchronized(logs) { logs.clear() }
         logLine("▶ 开始运行：${flow.name}")
-        val r = FlowRunner(this, flow, store, object : FlowRunner.Listener {
-            override fun onLog(line: String) { logLine(line) }
+        lateinit var r: FlowRunner
+        r = FlowRunner(this, flow, store, object : FlowRunner.Listener {
+            override fun onLog(line: String) {
+                if (runner === r) logLine(line)
+            }
             override fun onRunning(run: Boolean) {
+                if (runner !== r) return
                 running = run
                 setToggleIcon(run)
                 if (!run) uiHandler.post { applyPreview() }
@@ -1130,6 +1152,8 @@ class ClickFlowService : AccessibilityService() {
         }
     }
 
+    data class TimedTap(val x: Float, val y: Float, val startMs: Long, val holdMs: Long)
+
     /** 同时点多处：把多个点按笔（每笔一条路径）放进同一次手势，同时按下/抬起 */
     fun tapMany(points: List<Triple<Float, Float, Long>>): Boolean {
         if (points.isEmpty()) return false
@@ -1149,6 +1173,32 @@ class ClickFlowService : AccessibilityService() {
         }
     }
 
+    /** 时序连点：同一手势内按 startMs 错峰调度多笔点击（单次最多 10 笔，总时长上限 60s） */
+    fun tapSequence(strokes: List<TimedTap>): Boolean {
+        if (strokes.isEmpty()) return false
+        if (strokes.size == 1 && strokes[0].startMs <= 0L) {
+            val s = strokes[0]
+            return tap(s.x, s.y, s.holdMs)
+        }
+        return try {
+            val maxBatch = android.accessibilityservice.GestureDescription.getMaxStrokeCount().coerceAtLeast(1)
+            val b = GestureDescription.Builder()
+            for (s in strokes.take(maxBatch)) {
+                val path = Path().apply { moveTo(s.x, s.y) }
+                b.addStroke(
+                    GestureDescription.StrokeDescription(
+                        path,
+                        s.startMs.coerceAtLeast(0L),
+                        s.holdMs.coerceAtLeast(1L)
+                    )
+                )
+            }
+            dispatchGesture(b.build(), null, null)
+        } catch (t: Throwable) {
+            false
+        }
+    }
+
     /** 从 (x1,y1) 滑到 (x2,y2)，用时 durMs 毫秒。 */
     fun swipe(x1: Float, y1: Float, x2: Float, y2: Float, durMs: Long = 300L): Boolean {
         return try {
@@ -1157,6 +1207,30 @@ class ClickFlowService : AccessibilityService() {
                 lineTo(x2, y2)
             }
             val stroke = GestureDescription.StrokeDescription(path, 0, durMs.coerceAtLeast(1L))
+            val gesture = GestureDescription.Builder().addStroke(stroke).build()
+            dispatchGesture(gesture, null, null)
+        } catch (t: Throwable) {
+            false
+        }
+    }
+
+    /** 沿多个轨迹点依次连续滑动，总耗时 durMs 毫秒。 */
+    fun swipePath(points: List<Pair<Float, Float>>, durMs: Long = 500L): Boolean {
+        if (points.size < 2) return false
+        return try {
+            val path = Path()
+            val p0 = points[0]
+            path.moveTo(p0.first, p0.second)
+            var moved = false
+            for (i in 1 until points.size) {
+                val pt = points[i]
+                val dx = pt.first - points[i - 1].first
+                val dy = pt.second - points[i - 1].second
+                if (dx * dx + dy * dy >= 1f) moved = true
+                path.lineTo(pt.first, pt.second)
+            }
+            if (!moved) path.lineTo(p0.first + 0.5f, p0.second + 0.5f)
+            val stroke = GestureDescription.StrokeDescription(path, 0, durMs.coerceIn(1L, 60_000L))
             val gesture = GestureDescription.Builder().addStroke(stroke).build()
             dispatchGesture(gesture, null, null)
         } catch (t: Throwable) {

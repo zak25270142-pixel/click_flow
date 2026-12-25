@@ -127,6 +127,10 @@ data class Snapshot(
  *  - delay：延时 ms
  *  - tap：点击 ptA；dur=按住时长 ms(≥1)；jitter=随机抖动半径 px；blocking=是否阻塞（false 发出点击后立即继续，相邻非阻塞点击合并成一次多指同时点击）
  *  - drag：拖动 ptA → ptB；dur=滑动时长 ms(≥1)
+ *  - path：连续轨迹拖动 ptPath[0→1→…]；dur=总滑动时长 ms(≥1)
+ *  - multiTap：紫色连点；对 ptA 连续点击 repeatCount 次，每次间隔 intervalMs，可选期间是否阻塞
+ *  - clickIf：橙色快捷条件点击/拖动；检测到 snapId 后自动对相对坐标点（或普通点）执行单击或拖动
+ *  - func：全局子流程调用；调用 FuncStore 中的 funcId（所有脚本共用）
  *  - if / elif：条件 = 检测到/未检测到 快照 snapId；thresholdOverride(0=用快照阈值)；body=唯一卡槽
  *  - else：body=唯一卡槽（同层紧跟 if/elif 组成分支链）
  *  - while：可选 快照条件 + 循环次数上限 maxRounds + 运行时间上限 maxTimeMs + 每轮最少间隔 intervalMs；全空 = while 1；body=唯一卡槽
@@ -137,6 +141,8 @@ data class Card(
     var type: String = "delay",
     var ptA: String = "",
     var ptB: String = "",
+    var ptPath: MutableList<String> = mutableListOf(),
+    var funcId: String = "",
     var dur: Int = 40,
     var jitter: Int = 0,
     var blocking: Boolean = true,
@@ -146,18 +152,27 @@ data class Card(
     var maxRounds: Int = 0,
     var maxTimeMs: Int = 0,
     var intervalMs: Int = 0,
+    var repeatCount: Int = 5,
+    var dragMode: Boolean = false,
     var ms: Int = 500,
     var body: MutableList<Card> = mutableListOf()
 ) {
-    fun fresh(): Card = copy(body = mutableListOf())
+    fun fresh(): Card = copy(ptPath = ArrayList(ptPath), body = mutableListOf())
 
     fun toJson(): JSONObject = JSONObject().apply {
         put("type", type)
         put("ptA", ptA); put("ptB", ptB)
+        if (ptPath.isNotEmpty()) {
+            val pa = JSONArray()
+            ptPath.forEach { pa.put(it) }
+            put("ptPath", pa)
+        }
+        if (funcId.isNotEmpty()) put("funcId", funcId)
         put("dur", dur); put("jitter", jitter); put("blocking", blocking)
         put("snapId", snapId); put("notFound", notFound)
         put("thresholdOverride", thresholdOverride.toDouble())
         put("maxRounds", maxRounds); put("maxTimeMs", maxTimeMs); put("intervalMs", intervalMs)
+        put("repeatCount", repeatCount); put("dragMode", dragMode)
         put("ms", ms)
         val arr = JSONArray()
         body.forEach { arr.put(it.toJson()) }
@@ -170,6 +185,7 @@ data class Card(
                 type = o.optString("type", "delay"),
                 ptA = o.optString("ptA", ""),
                 ptB = o.optString("ptB", ""),
+                funcId = o.optString("funcId", ""),
                 dur = o.optInt("dur", 40),
                 jitter = o.optInt("jitter", 0),
                 blocking = o.optBoolean("blocking", true),
@@ -179,9 +195,16 @@ data class Card(
                 maxRounds = o.optInt("maxRounds", 0),
                 maxTimeMs = o.optInt("maxTimeMs", 0),
                 intervalMs = o.optInt("intervalMs", 0),
+                repeatCount = o.optInt("repeatCount", 5).coerceAtLeast(1),
+                dragMode = o.optBoolean("dragMode", false),
                 ms = o.optInt("ms", 500)
             )
-            if (c.dur < 1) c.dur = if (c.type == "drag") 300 else 40
+            val pa = o.optJSONArray("ptPath")
+            if (pa != null) for (i in 0 until pa.length()) {
+                val ref = pa.optString(i, "")
+                if (ref.isNotEmpty()) c.ptPath.add(ref)
+            }
+            if (c.dur < 1) c.dur = if (c.type == "drag" || c.type == "path" || (c.type == "clickIf" && c.dragMode)) 300 else 40
             val arr = o.optJSONArray("body")
             if (arr != null) for (i in 0 until arr.length()) c.body.add(fromJson(arr.getJSONObject(i)))
             return c
@@ -239,6 +262,7 @@ data class Flow(
                 for (c in cards) {
                     if (c.ptA.isNotEmpty() && !validPoint(c.ptA)) c.ptA = ""
                     if (c.ptB.isNotEmpty() && !validPoint(c.ptB)) c.ptB = ""
+                    if (c.ptPath.isNotEmpty()) c.ptPath.retainAll { validPoint(it) }
                     if (c.snapId.isNotEmpty() && c.snapId !in snapIds) c.snapId = ""
                     clean(c.body)
                 }
@@ -355,14 +379,17 @@ class FlowStore(private val ctx: Context) {
     val imgDir: File = File(dir, "img")
     private val flowFile: File = File(dir, "flow.json")
     private val savesDir: File = File(ctx.filesDir, "saves")
+    private val funcsDir: File = File(ctx.filesDir, "funcs")
     private val prefs = ctx.getSharedPreferences("cf_store", Context.MODE_PRIVATE)
 
     data class SaveInfo(val key: String, val name: String, val components: Int, val cards: Int, val savedAt: Long)
+    data class FuncInfo(val id: String, val name: String, val components: Int, val cards: Int, val updatedAt: Long)
 
     companion object {
         const val AUTO_KEY = "_autobackup"
+        private const val PRE_FUNC_KEY = "_prefunc"
 
-        /** 工作流程被整体替换（读档 / 新建 / 另存为）时 +1，已打开的编程页据此重新载入 */
+        /** 工作流程被整体替换（读档 / 新建 / 另存为 / 切换 func）时 +1，已打开的编程页据此重新载入 */
         @Volatile
         var generation: Int = 0
             private set
@@ -376,10 +403,19 @@ class FlowStore(private val ctx: Context) {
             return n
         }
 
+        fun isReservedName(name: String): Boolean {
+            val clean = name.trim()
+            return clean == "." || clean == ".." || clean == AUTO_KEY || clean == PRE_FUNC_KEY
+        }
+
+        private fun isSafeKey(key: String): Boolean =
+            key.isNotEmpty() && key != "." && key != ".." && !key.contains('/') && !key.contains('\\')
+
         private fun keyOf(name: String): String = URLEncoder.encode(name, "UTF-8")
     }
 
     val activeKey: String? get() = prefs.getString("active_key", null)
+    val editingFuncId: String? get() = prefs.getString("editing_func_id", null)
 
     private fun setActive(key: String?) {
         prefs.edit().apply {
@@ -387,9 +423,24 @@ class FlowStore(private val ctx: Context) {
         }.apply()
     }
 
+    private fun setEditingFunc(funcId: String?, prevActiveKey: String? = null, savePrev: Boolean = false) {
+        prefs.edit().apply {
+            if (funcId == null) {
+                remove("editing_func_id")
+                remove("prev_active_key")
+            } else {
+                putString("editing_func_id", funcId)
+                if (savePrev) {
+                    if (prevActiveKey == null) remove("prev_active_key") else putString("prev_active_key", prevActiveKey)
+                }
+            }
+        }.apply()
+    }
+
     private fun assetCount(flow: Flow): Int = flow.points.size + flow.snapshots.size
 
     fun activeInfo(): SaveInfo? {
+        if (editingFuncId != null) return null
         val k = activeKey ?: return null
         val f = File(File(savesDir, k), "flow.json")
         if (!f.exists()) return null
@@ -399,6 +450,11 @@ class FlowStore(private val ctx: Context) {
         } catch (_: Throwable) {
             null
         }
+    }
+
+    fun editingFuncInfo(): FuncInfo? {
+        val fid = editingFuncId ?: return null
+        return funcInfo(fid)
     }
 
     fun load(): Flow {
@@ -413,8 +469,13 @@ class FlowStore(private val ctx: Context) {
 
     fun save(flow: Flow) {
         saveWorking(flow)
+        val fid = editingFuncId
+        if (fid != null) {
+            writeBundle(funcDir(fid), flow, imgDir)
+            return
+        }
         val k = activeKey ?: return
-        if (k != AUTO_KEY) writeArchive(k, flow)
+        if (k != AUTO_KEY && k != PRE_FUNC_KEY) writeArchive(k, flow)
     }
 
     private fun saveWorking(flow: Flow) {
@@ -424,6 +485,10 @@ class FlowStore(private val ctx: Context) {
 
     fun newBlankWorking() {
         try {
+            if (editingFuncId != null) {
+                save(load())
+                setEditingFunc(null)
+            }
             setActive(null)
             dir.deleteRecursively()
             generation++
@@ -438,6 +503,7 @@ class FlowStore(private val ctx: Context) {
         val dirs = savesDir.listFiles() ?: return out
         for (d in dirs) {
             if (!d.isDirectory) continue
+            if (d.name.endsWith(".tmp") || d.name.endsWith(".bak")) continue
             val f = File(d, "flow.json")
             if (!f.exists()) continue
             try {
@@ -450,11 +516,15 @@ class FlowStore(private val ctx: Context) {
         return out
     }
 
-    fun archiveExists(name: String): Boolean = File(File(savesDir, keyOf(name.trim())), "flow.json").exists()
+    fun archiveExists(name: String): Boolean {
+        val clean = name.trim()
+        if (clean.isEmpty() || isReservedName(clean)) return false
+        return File(File(savesDir, keyOf(clean)), "flow.json").exists()
+    }
 
     fun archiveCurrent(name: String): Boolean {
         val clean = name.trim()
-        if (clean.isEmpty()) return false
+        if (clean.isEmpty() || isReservedName(clean)) return false
         return try {
             val flow = load()
             flow.name = clean
@@ -472,7 +542,7 @@ class FlowStore(private val ctx: Context) {
     fun uniqueArchiveName(base: String): String {
         val clean = base.trim()
         if (clean.isEmpty()) return clean
-        if (!archiveExists(clean)) return clean
+        if (!isReservedName(clean) && !archiveExists(clean)) return clean
         var i = 1
         while (archiveExists("$clean($i)")) i++
         return "$clean($i)"
@@ -496,13 +566,14 @@ class FlowStore(private val ctx: Context) {
     }
 
     fun renameArchive(key: String, newName: String): Boolean {
-        if (key == AUTO_KEY) return false
+        if (key == AUTO_KEY || !isSafeKey(key)) return false
         val clean = newName.trim()
-        if (clean.isEmpty()) return false
+        if (clean.isEmpty() || isReservedName(clean)) return false
         val oldDir = File(savesDir, key)
         val oldFile = File(oldDir, "flow.json")
         if (!oldFile.exists()) return false
         val newKey = keyOf(clean)
+        if (!isSafeKey(newKey)) return false
         val newDir = File(savesDir, newKey)
         if (newKey != key && File(newDir, "flow.json").exists()) return false
         return try {
@@ -527,18 +598,40 @@ class FlowStore(private val ctx: Context) {
     }
 
     private fun writeArchive(key: String, flow: Flow): Boolean {
+        if (!isSafeKey(key)) return false
+        return writeBundle(File(savesDir, key), flow, imgDir)
+    }
+
+    private fun writeBundle(target: File, flow: Flow, srcImgDir: File): Boolean {
+        val parent = target.parentFile ?: return false
+        val name = target.name
+        val tmp = File(parent, "$name.tmp")
+        val bak = File(parent, "$name.bak")
         return try {
-            val d = File(savesDir, key)
-            d.deleteRecursively()
-            val img = File(d, "img").apply { mkdirs() }
-            File(d, "flow.json").writeText(flow.toJson().toString(2), Charsets.UTF_8)
+            parent.mkdirs()
+            tmp.deleteRecursively()
+            val img = File(tmp, "img").apply { mkdirs() }
+            File(tmp, "flow.json").writeText(flow.toJson().toString(2), Charsets.UTF_8)
             for (s in flow.snapshots) {
                 if (s.file.isEmpty()) continue
-                val src = File(imgDir, s.file)
+                val src = File(srcImgDir, s.file)
                 if (src.exists()) src.copyTo(File(img, s.file), overwrite = true)
             }
+            bak.deleteRecursively()
+            val hadOld = target.exists()
+            if (hadOld && !target.renameTo(bak)) {
+                tmp.deleteRecursively()
+                return false
+            }
+            if (!tmp.renameTo(target)) {
+                if (hadOld) bak.renameTo(target)
+                tmp.deleteRecursively()
+                return false
+            }
+            if (hadOld) bak.deleteRecursively()
             true
         } catch (_: Throwable) {
+            try { tmp.deleteRecursively() } catch (_: Throwable) {}
             false
         }
     }
@@ -548,15 +641,19 @@ class FlowStore(private val ctx: Context) {
         val srcFlow = File(d, "flow.json")
         if (!srcFlow.exists()) return false
         return try {
+            if (editingFuncId != null) {
+                save(load())
+                setEditingFunc(null)
+            }
             val cur = load()
-            if (key != AUTO_KEY && (cur.points.isNotEmpty() || cur.snapshots.isNotEmpty() || cur.program.isNotEmpty())) {
+            if (key != AUTO_KEY && key != PRE_FUNC_KEY && (cur.points.isNotEmpty() || cur.snapshots.isNotEmpty() || cur.program.isNotEmpty())) {
                 writeArchive(AUTO_KEY, cur)
             }
             imgDir.mkdirs()
             imgDir.listFiles()?.forEach { it.deleteRecursively() }
             File(d, "img").listFiles()?.forEach { if (it.isFile) it.copyTo(File(imgDir, it.name), overwrite = true) }
             flowFile.writeText(srcFlow.readText(Charsets.UTF_8), Charsets.UTF_8)
-            setActive(if (key == AUTO_KEY) null else key)
+            setActive(if (key == AUTO_KEY || key == PRE_FUNC_KEY) null else key)
             generation++
             true
         } catch (_: Throwable) {
@@ -565,7 +662,7 @@ class FlowStore(private val ctx: Context) {
     }
 
     fun deleteArchive(key: String): Boolean {
-        if (key == AUTO_KEY) return false
+        if (key == AUTO_KEY || key == PRE_FUNC_KEY) return false
         return try {
             val ok = File(savesDir, key).deleteRecursively()
             if (activeKey == key) setActive(null)
@@ -573,6 +670,196 @@ class FlowStore(private val ctx: Context) {
         } catch (_: Throwable) {
             false
         }
+    }
+
+    // ---------------- 全局 func（所有脚本共用） ----------------
+
+    fun funcDir(id: String): File = File(funcsDir, id)
+    fun funcImgDir(id: String): File = File(funcDir(id), "img")
+
+    fun funcInfo(id: String): FuncInfo? {
+        if (!isSafeKey(id)) return null
+        val f = File(funcDir(id), "flow.json")
+        if (!f.exists()) return null
+        return try {
+            val flow = Flow.fromJson(JSONObject(f.readText(Charsets.UTF_8)))
+            FuncInfo(id, flow.name, assetCount(flow), countCards(flow.program), f.lastModified())
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    fun listFuncs(): List<FuncInfo> {
+        val out = ArrayList<FuncInfo>()
+        val dirs = funcsDir.listFiles() ?: return out
+        for (d in dirs) {
+            if (!d.isDirectory) continue
+            if (d.name.endsWith(".tmp") || d.name.endsWith(".bak")) continue
+            val f = File(d, "flow.json")
+            if (!f.exists()) continue
+            try {
+                val flow = Flow.fromJson(JSONObject(f.readText(Charsets.UTF_8)))
+                out.add(FuncInfo(d.name, flow.name, assetCount(flow), countCards(flow.program), f.lastModified()))
+            } catch (_: Throwable) {
+            }
+        }
+        out.sortByDescending { it.updatedAt }
+        return out
+    }
+
+    fun funcExistsName(name: String, excludeId: String? = null): Boolean {
+        val clean = name.trim()
+        if (clean.isEmpty()) return false
+        return listFuncs().any { it.id != excludeId && it.name == clean }
+    }
+
+    fun uniqueFuncName(base: String): String {
+        val clean = base.trim().ifEmpty { "func" }
+        if (!funcExistsName(clean)) return clean
+        var i = 1
+        while (funcExistsName("$clean($i)")) i++
+        return "$clean($i)"
+    }
+
+    private fun nextFuncId(): String {
+        val used = (funcsDir.listFiles()?.map { it.name } ?: emptyList()).toSet()
+        var i = 1
+        while ("fn_$i" in used) i++
+        return "fn_$i"
+    }
+
+    fun createFunc(rawName: String): FuncInfo? {
+        val clean = rawName.trim()
+        if (clean.isEmpty() || isReservedName(clean)) return null
+        val unique = uniqueFuncName(clean)
+        val id = nextFuncId()
+        val f = Flow(name = unique, program = mutableListOf())
+        val dir = funcDir(id)
+        if (!writeBundle(dir, f, File(dir, "img"))) return null
+        return funcInfo(id)
+    }
+
+    fun loadFunc(id: String): Flow? {
+        if (!isSafeKey(id)) return null
+        val f = File(funcDir(id), "flow.json")
+        if (!f.exists()) return null
+        return try {
+            Flow.fromJson(JSONObject(f.readText(Charsets.UTF_8)))
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    fun saveFunc(id: String, flow: Flow): Boolean {
+        if (!isSafeKey(id)) return false
+        val target = funcDir(id)
+        val srcImg = if (editingFuncId == id) imgDir else funcImgDir(id)
+        val ok = writeBundle(target, flow, srcImg)
+        if (ok && editingFuncId == id) {
+            saveWorking(flow)
+            generation++
+        }
+        return ok
+    }
+
+    fun renameFunc(id: String, newName: String): Boolean {
+        val clean = newName.trim()
+        if (!isSafeKey(id) || clean.isEmpty() || isReservedName(clean)) return false
+        if (funcExistsName(clean, excludeId = id)) return false
+        val flow = loadFunc(id) ?: return false
+        flow.name = clean
+        return saveFunc(id, flow)
+    }
+
+    fun deleteFunc(id: String): Boolean {
+        if (!isSafeKey(id)) return false
+        if (editingFuncId == id) {
+            setEditingFunc(null)
+            dir.deleteRecursively()
+            generation++
+        }
+        return try {
+            funcDir(id).deleteRecursively()
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    /** 把某个全局 func 载入工作区供悬浮编辑层采样（+点 / 采样 / 流程）；原脚本先暂存，退出时可恢复 */
+    fun loadFuncForEditing(id: String): Boolean {
+        if (!isSafeKey(id)) return false
+        val d = funcDir(id)
+        val srcFlow = File(d, "flow.json")
+        if (!srcFlow.exists()) return false
+        return try {
+            val prevEditing = editingFuncId
+            val cur = load()
+            if (prevEditing != null) {
+                writeBundle(funcDir(prevEditing), cur, imgDir)
+            } else {
+                val ak = activeKey
+                if (ak != null && ak != AUTO_KEY && ak != PRE_FUNC_KEY) {
+                    writeArchive(ak, cur)
+                } else {
+                    writeArchive(PRE_FUNC_KEY, cur)
+                }
+            }
+            imgDir.mkdirs()
+            imgDir.listFiles()?.forEach { it.deleteRecursively() }
+            File(d, "img").listFiles()?.forEach { if (it.isFile) it.copyTo(File(imgDir, it.name), overwrite = true) }
+            flowFile.writeText(srcFlow.readText(Charsets.UTF_8), Charsets.UTF_8)
+            setEditingFunc(id, activeKey, savePrev = prevEditing == null)
+            generation++
+            true
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    /** 结束 func 的悬浮编辑，保存回 FuncStore 并恢复进入前的脚本工作区 */
+    fun exitFuncEditing(): Boolean {
+        val fid = editingFuncId ?: return false
+        val cur = load()
+        writeBundle(funcDir(fid), cur, imgDir)
+        val prevKey = prefs.getString("prev_active_key", null)
+        setEditingFunc(null)
+        val restored = when {
+            prevKey != null && File(File(savesDir, prevKey), "flow.json").exists() -> loadArchive(prevKey)
+            File(File(savesDir, PRE_FUNC_KEY), "flow.json").exists() -> {
+                val ok = loadArchive(PRE_FUNC_KEY)
+                File(savesDir, PRE_FUNC_KEY).deleteRecursively()
+                ok
+            }
+            else -> {
+                dir.deleteRecursively()
+                generation++
+                true
+            }
+        }
+        return restored
+    }
+
+    /** 校验在 callerFuncId 中调用 targetFuncId 是否会形成递归闭环 */
+    fun wouldCreateFuncCycle(callerFuncId: String, targetFuncId: String): Boolean {
+        if (callerFuncId.isBlank() || targetFuncId.isBlank()) return false
+        if (callerFuncId == targetFuncId) return true
+        val visiting = HashSet<String>()
+        fun scanCards(cards: List<Card>): Boolean {
+            for (c in cards) {
+                if (c.type == "func" && c.funcId.isNotEmpty()) {
+                    if (c.funcId == callerFuncId) return true
+                    if (visiting.add(c.funcId)) {
+                        val sub = loadFunc(c.funcId)
+                        if (sub != null && scanCards(sub.program)) return true
+                    }
+                }
+                if (scanCards(c.body)) return true
+            }
+            return false
+        }
+        val target = loadFunc(targetFuncId) ?: return false
+        visiting.add(targetFuncId)
+        return scanCards(target.program)
     }
 
     // ---------------- 编号 / 素材文件 ----------------
@@ -629,5 +916,8 @@ class FlowStore(private val ctx: Context) {
         FileOutputStream(File(imgDir, file)).use { bm.compress(Bitmap.CompressFormat.PNG, 100, it) }
     }
 
-    fun loadSnapshot(file: String): Bitmap? = BitmapFactory.decodeFile(File(imgDir, file).absolutePath)
+    fun loadSnapshot(file: String): Bitmap? = loadSnapshotFrom(imgDir, file)
+
+    fun loadSnapshotFrom(folder: File, file: String): Bitmap? =
+        BitmapFactory.decodeFile(File(folder, file).absolutePath)
 }

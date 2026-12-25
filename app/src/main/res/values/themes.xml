@@ -3,13 +3,14 @@
     <style name="Theme.ClickFlow" parent="Theme.Material3.Light.NoActionBar">
         <item name="colorPrimary">@color/cf_primary</item>
         <item name="colorOnPrimary">#FFFFFF</item>
-        <item name="colorPrimaryContainer">#E8F0FF</item>
-        <item name="colorOnPrimaryContainer">#12388F</item>
-        <item name="colorSecondaryContainer">#E3ECFF</item>
-        <item name="colorOnSecondaryContainer">#12388F</item>
+        <item name="colorPrimaryContainer">@color/cf_primary_soft</item>
+        <item name="colorOnPrimaryContainer">@color/cf_primary_ink</item>
+        <item name="colorSecondaryContainer">#E0E7FF</item>
+        <item name="colorOnSecondaryContainer">#1E3A8A</item>
         <item name="android:colorBackground">@color/cf_bg</item>
         <item name="colorSurface">@color/cf_surface</item>
         <item name="android:statusBarColor">@color/cf_bg</item>
+        <item name="android:navigationBarColor">@color/cf_bg</item>
         <item name="android:windowLightStatusBar">true</item>
     </style>
 
@@ -19,7 +20,7 @@
         <item name="android:textSize">12sp</item>
         <item name="android:textStyle">bold</item>
         <item name="android:textColor">@color/cf_text_secondary</item>
-        <item name="android:letterSpacing">0.06</item>
+        <item name="android:letterSpacing">0.05</item>
         <item name="android:layout_marginTop">22dp</item>
         <item name="android:layout_marginBottom">8dp</item>
     </style>

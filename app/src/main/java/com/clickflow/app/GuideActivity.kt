@@ -15,7 +15,7 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.launch
 
-/** 新手指南：上手步骤 + 授权 + 自检（截图测试 / 文字探针）+ 悬浮条显示 + 运行日志 */
+/** 新手指南：授权 + 自检（截图测试 / 文字探针）+ 运行日志 + 上手说明 */
 class GuideActivity : AppCompatActivity() {
 
     private lateinit var tvLog: TextView
@@ -28,7 +28,7 @@ class GuideActivity : AppCompatActivity() {
         }
     }
 
-    /** MediaProjection 授权结果：回传给无障碍服务，截图走投影（Android 10 及以下必需） */
+    /** MediaProjection 授权结果：回传给无障碍服务，截图走投影（Android 10 及以下必需；11+ 作为备用） */
     private val screenPerm = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { res ->
         val svc = ClickFlowService.instance
         if (svc == null) {
@@ -53,8 +53,6 @@ class GuideActivity : AppCompatActivity() {
         findViewById<Button>(R.id.btnScreenPerm).setOnClickListener { requestScreenPermission() }
         findViewById<Button>(R.id.btnShotTest).setOnClickListener { runShotTest() }
         findViewById<Button>(R.id.btnNodeProbe).setOnClickListener { runNodeProbe() }
-        findViewById<Button>(R.id.btnShowBar).setOnClickListener { toggleBar(true) }
-        findViewById<Button>(R.id.btnHideBar).setOnClickListener { toggleBar(false) }
         findViewById<Button>(R.id.btnLogRefresh).setOnClickListener { refreshRunLog() }
     }
 
@@ -108,7 +106,7 @@ class GuideActivity : AppCompatActivity() {
         tvLog.text = "截图测试中…"
         lifecycleScope.launch {
             val t0 = SystemClock.elapsedRealtime()
-            val bmp = svc.capture()
+            val bmp = svc.capture(timeoutMs = 5000L)
             val cost = SystemClock.elapsedRealtime() - t0
             tvLog.text = if (bmp == null) {
                 "截图失败（${svc.captureFailReason()}）"
@@ -119,19 +117,9 @@ class GuideActivity : AppCompatActivity() {
         }
     }
 
-    private fun toggleBar(show: Boolean) {
-        val svc = ClickFlowService.instance
-        if (svc == null) {
-            toast("请先在「授权」里开启 ClickFlow 服务")
-            return
-        }
-        if (show) svc.showBar() else svc.hideBar()
-        toast(if (show) "已显示悬浮条" else "已隐藏悬浮条")
-    }
-
     private fun refreshRunLog() {
         val lines = ClickFlowService.instance?.recentLogs() ?: emptyList()
-        tvRunLog.text = if (lines.isEmpty()) "运行日志：（空）" else lines.takeLast(60).joinToString("\n")
+        tvRunLog.text = if (lines.isEmpty()) "（空）" else lines.takeLast(60).joinToString("\n")
     }
 
     private fun toast(msg: String) {

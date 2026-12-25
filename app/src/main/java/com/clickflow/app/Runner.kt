@@ -8,6 +8,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import java.io.File
 import kotlin.math.cos
 import kotlin.math.max
 import kotlin.math.min
@@ -23,9 +24,9 @@ import kotlin.random.Random
  *  - 条件：检测到/未检测到 某快照（阈值 = 该积木的覆盖阈值 >0，否则快照阈值）；坐标点未绑定/找不到快照 → 不成立
  *  - while：可选快照条件 + 次数上限 + 时间上限 + 每轮最少间隔；属性全空 = while 1
  *  - delayUntil：轮询直到快照条件成立，可设最大等待时间（0=不限）与轮询间隔（默认 100ms）
- *  - 点击/拖动：引用坐标点；绝对点=固定整屏坐标；相对点=所属快照匹配落点的模板中心 + (dx,dy)
- *  - 相对点解析时若所属快照不在本次缓存中，会重新查找该快照（其查找范围若是绑定两点则递归解析，防环靠编辑期 DAG 校验）
- *  - 任何点击/拖动/延时后清空快照匹配缓存（屏幕可能已变）；条件求值每次重新捕获
+ *  - 点击/拖动/轨迹：引用坐标点；绝对点=固定整屏坐标；相对点=所属快照匹配落点的模板中心 + (dx,dy)
+ *  - func：调用全局子流程（从 FuncStore 加载其独立的坐标点、快照图库和积木流程），带递归/深度保护
+ *  - 任何点击/拖动/轨迹/延时后清空快照匹配缓存（屏幕可能已变）；条件求值每次重新捕获
  */
 class FlowRunner(
     private val svc: ClickFlowService,
@@ -42,10 +43,15 @@ class FlowRunner(
     private enum class Sig { NONE, BREAK, CONTINUE, STOP }
 
     private data class Find(val snap: Snapshot, val conf: Float, val left: Int, val top: Int)
+    private data class ExecCtx(val flow: Flow, val imgDir: File, val ctxKey: String)
 
     private var job: Job? = null
     private val scope = CoroutineScope(Dispatchers.Default)
-    private val snapCache = HashMap<String, Bitmap>()
+    private val bgJobs = java.util.Collections.synchronizedList(ArrayList<Job>())
+    private val snapCache = HashMap<Pair<String, String>, Bitmap>()
+    private val funcFlowCache = HashMap<String, Flow?>()
+    private val funcStack = ArrayList<String>()
+
     /** 当前屏幕缓存帧：同一轮连续条件判断复用同一张截图；动作/延时/循环间隔后由 clearCache 释放 */
     private var cachedFrame: Bitmap? = null
     private var cachedMasks: List<Rect> = emptyList()
@@ -58,15 +64,17 @@ class FlowRunner(
     private data class PendingTap(val x: Float, val y: Float, val hold: Long, val label: String)
     private val pendingTaps = ArrayList<PendingTap>()
 
-    /** 当前屏幕下各快照最近一次成功匹配（任何操作后清空） */
-    private val matchCache = HashMap<String, Find?>()
+    /** 当前屏幕下各快照最近一次匹配（按 上下文+快照ID+阈值 缓存，避免 func 与主流程 ID 冲突） */
+    private val matchCache = HashMap<Triple<String, String, Float>, Find?>()
     /** locate 递归保护（防脏数据循环依赖） */
-    private val resolving = HashSet<String>()
+    private val resolving = HashSet<Pair<String, String>>()
 
     val isRunning: Boolean get() = job?.isActive == true
 
     fun start() {
         if (isRunning) return
+        val rootCtx = ExecCtx(flow, store.imgDir, "")
+        val initialFuncId = store.editingFuncId
         job = scope.launch {
             listener.onRunning(true)
             log("▶ 开始: ${flow.name}")
@@ -74,7 +82,10 @@ class FlowRunner(
                 clearCache()
                 pendingTaps.clear()
                 resolving.clear()
-                execList(flow.program)
+                funcFlowCache.clear()
+                funcStack.clear()
+                if (!initialFuncId.isNullOrBlank()) funcStack.add(initialFuncId)
+                execList(flow.program, rootCtx)
                 flushPendingTaps()
                 log("■ 流程结束")
             } catch (c: CancellationException) {
@@ -83,7 +94,9 @@ class FlowRunner(
                 android.util.Log.e("ClickFlow", "runner error", t)
                 log("✗ 出错: ${t.javaClass.simpleName}: ${t.message}")
             } finally {
+                cancelBgJobs()
                 pendingTaps.clear()
+                funcStack.clear()
                 clearCache()
                 listener.onActive(null)
                 listener.onRunning(false)
@@ -92,7 +105,15 @@ class FlowRunner(
     }
 
     fun stopNow() {
+        cancelBgJobs()
         job?.cancel()
+    }
+
+    private fun cancelBgJobs() {
+        synchronized(bgJobs) {
+            bgJobs.forEach { it.cancel() }
+            bgJobs.clear()
+        }
     }
 
     private fun log(s: String) = listener.onLog(s)
@@ -116,7 +137,8 @@ class FlowRunner(
         val batch = pendingTaps.toList()
         pendingTaps.clear()
         val pts = batch.map { Triple(it.x, it.y, it.hold) }
-        svc.tapMany(pts)
+        val ok = svc.tapMany(pts)
+        if (!ok) log("✗ 多指点击派发失败（×${batch.size}）")
         for (t in batch) {
             svc.flashTap(t.x, t.y)
             val tag = if (batch.size > 1) " · 同时×${batch.size}" else " · 不阻塞"
@@ -126,7 +148,7 @@ class FlowRunner(
 
     // ---------------- 执行 ----------------
 
-    private suspend fun execList(cards: List<Card>): Sig {
+    private suspend fun execList(cards: List<Card>, ctx: ExecCtx): Sig {
         var i = 0
         while (i < cards.size) {
             checkActive()
@@ -143,17 +165,17 @@ class FlowRunner(
                     if (b.type == "else") {
                         log("else → 执行")
                         matched = true
-                        sig = execList(b.body)
+                        sig = execList(b.body, ctx)
                         break
                     }
-                    val ok = evalCond(b)
+                    val ok = evalCond(b, ctx)
                     if (ok) {
-                        log("${b.type} ${condText(b)} → 成立")
+                        log("${b.type} ${condText(b, ctx)} → 成立")
                         matched = true
-                        sig = execList(b.body)
+                        sig = execList(b.body, ctx)
                         break
                     } else {
-                        log("${b.type} ${condText(b)} → 不成立")
+                        log("${b.type} ${condText(b, ctx)} → 不成立")
                     }
                 }
                 if (!matched) log("分支链无命中（无 else），跳过")
@@ -166,7 +188,7 @@ class FlowRunner(
                 i++
                 continue
             }
-            val sig = execCard(c)
+            val sig = execCard(c, ctx)
             if (sig != Sig.NONE) { flushPendingTaps(); return sig }
             i++
         }
@@ -174,7 +196,7 @@ class FlowRunner(
         return Sig.NONE
     }
 
-    private suspend fun execCard(card: Card): Sig {
+    private suspend fun execCard(card: Card, ctx: ExecCtx): Sig {
         when (card.type) {
             "delay" -> {
                 if (card.ms > 0) {
@@ -185,23 +207,24 @@ class FlowRunner(
             }
 
             "tap" -> {
-                val name = PointRefs.displayName(flow, card.ptA)
+                val name = PointRefs.displayName(ctx.flow, card.ptA)
                 val (sw, sh) = screenSize()
-                val p = resolvePoint(card.ptA, sw.roundToInt(), sh.roundToInt())
+                val p = resolvePoint(card.ptA, sw.roundToInt(), sh.roundToInt(), ctx)
                 if (p == null) {
                     log("✗ 点击［$name］：坐标点无法解析（未绑定或依赖的快照未找到）")
                     return Sig.NONE
                 }
                 val (jx, jy) = jitterPoint(card.jitter.toFloat())
                 val hold = card.dur.coerceAtLeast(1).toLong()
-                val x = (p.first + jx).coerceIn(0f, sw - 1f)
-                val y = (p.second + jy).coerceIn(0f, sh - 1f)
+                val x = (p.first + jx).coerceIn(0f, (sw - 1f).coerceAtLeast(0f))
+                val y = (p.second + jy).coerceIn(0f, (sh - 1f).coerceAtLeast(0f))
                 if (!card.blocking) {
                     pendingTaps.add(PendingTap(x, y, hold, name))
                     if (pendingTaps.size >= 4) flushPendingTaps()
                     return Sig.NONE
                 }
-                svc.tap(x, y, hold)
+                val ok = svc.tap(x, y, hold)
+                if (!ok) log("✗ 点击派发失败［$name］")
                 delay(hold)
                 clearCache()
                 svc.flashTap(x, y)
@@ -210,21 +233,204 @@ class FlowRunner(
             }
 
             "drag" -> {
-                val nameA = PointRefs.displayName(flow, card.ptA)
-                val nameB = PointRefs.displayName(flow, card.ptB)
+                val nameA = PointRefs.displayName(ctx.flow, card.ptA)
+                val nameB = PointRefs.displayName(ctx.flow, card.ptB)
                 val (sw, sh) = screenSize()
                 val fw = sw.roundToInt(); val fh = sh.roundToInt()
-                val a = resolvePoint(card.ptA, fw, fh)
-                val b = resolvePoint(card.ptB, fw, fh)
+                val a = resolvePoint(card.ptA, fw, fh, ctx)
+                val b = resolvePoint(card.ptB, fw, fh, ctx)
                 if (a == null || b == null) {
                     log("✗ 拖动［$nameA］->［$nameB］：坐标点无法解析（未绑定或依赖的快照未找到）")
                     return Sig.NONE
                 }
                 val dur = card.dur.coerceAtLeast(1).toLong()
-                svc.swipe(a.first, a.second, b.first, b.second, dur)
+                val ok = svc.swipe(a.first, a.second, b.first, b.second, dur)
+                if (!ok) log("✗ 拖动派发失败［$nameA］->［$nameB］")
                 delay(dur)
                 clearCache()
                 log("拖动［$nameA］->［$nameB］ (${a.first.roundToInt()},${a.second.roundToInt()}) → (${b.first.roundToInt()},${b.second.roundToInt()}) · ${dur}ms")
+                return Sig.NONE
+            }
+
+            "path" -> {
+                if (card.ptPath.size < 2) {
+                    log("✗ path：至少需要 2 个轨迹坐标点")
+                    return Sig.NONE
+                }
+                val (sw, sh) = screenSize()
+                val fw = sw.roundToInt(); val fh = sh.roundToInt()
+                val resolved = ArrayList<Pair<Float, Float>>(card.ptPath.size)
+                val names = ArrayList<String>(card.ptPath.size)
+                for (ref in card.ptPath) {
+                    val nm = PointRefs.displayName(ctx.flow, ref)
+                    val pt = resolvePoint(ref, fw, fh, ctx)
+                    if (pt == null) {
+                        log("✗ path：坐标点［$nm］无法解析（未绑定或依赖的快照未找到）")
+                        return Sig.NONE
+                    }
+                    resolved.add(pt)
+                    names.add(nm)
+                }
+                val dur = card.dur.coerceAtLeast(1).toLong()
+                val ok = svc.swipePath(resolved, dur)
+                if (!ok) log("✗ path 派发失败")
+                delay(dur)
+                clearCache()
+                log("path ［${names.joinToString(" → ")}］ · ${dur}ms")
+                return Sig.NONE
+            }
+
+            "func" -> {
+                val fid = card.funcId
+                if (fid.isBlank()) {
+                    log("✗ func：未绑定子流程")
+                    return Sig.NONE
+                }
+                if (fid in funcStack || funcStack.size >= 16) {
+                    log("✗ func［$fid］：检测到循环调用或嵌套超限（≥16），已跳过")
+                    return Sig.NONE
+                }
+                val fnFlow = funcFlowCache.getOrPut(fid) { store.loadFunc(fid) }
+                if (fnFlow == null) {
+                    log("✗ func［$fid］：找不到或已删除，已跳过")
+                    return Sig.NONE
+                }
+                log("▶ 调用 func［${fnFlow.name}］")
+                funcStack.add(fid)
+                try {
+                    val fnCtx = ExecCtx(fnFlow, store.funcImgDir(fid), fid)
+                    execList(fnFlow.program, fnCtx)
+                } finally {
+                    funcStack.removeAt(funcStack.lastIndex)
+                }
+                log("◀ 返回 func［${fnFlow.name}］")
+                return Sig.NONE
+            }
+
+            "multiTap" -> {
+                val name = PointRefs.displayName(ctx.flow, card.ptA)
+                val (sw, sh) = screenSize()
+                val p = resolvePoint(card.ptA, sw.roundToInt(), sh.roundToInt(), ctx)
+                if (p == null) {
+                    log("✗ 连点［$name］：坐标点无法解析（未绑定或依赖的快照未找到）")
+                    return Sig.NONE
+                }
+                val count = card.repeatCount.coerceAtLeast(1)
+                val hold = card.dur.coerceAtLeast(1).toLong()
+                val iv = card.intervalMs.coerceAtLeast(0).toLong()
+                if (card.blocking) {
+                    for (idx in 0 until count) {
+                        checkActive()
+                        val (jx, jy) = jitterPoint(card.jitter.toFloat())
+                        val x = (p.first + jx).coerceIn(0f, (sw - 1f).coerceAtLeast(0f))
+                        val y = (p.second + jy).coerceIn(0f, (sh - 1f).coerceAtLeast(0f))
+                        val ok = svc.tap(x, y, hold)
+                        if (!ok) log("✗ 连点第 ${idx + 1}/$count 次派发失败［$name］")
+                        delay(hold)
+                        svc.flashTap(x, y)
+                        if (idx < count - 1 && iv > 0L) delay(iv)
+                    }
+                    clearCache()
+                    log("连点［$name］ ×$count · 间隔 ${iv}ms · ${hold}ms")
+                } else {
+                    val gap = iv.coerceAtLeast(1L)
+                    val step = hold + gap
+                    val maxPerGesture = android.accessibilityservice.GestureDescription.getMaxStrokeCount().coerceIn(1, 10)
+                    val strokes = ArrayList<ClickFlowService.TimedTap>(count)
+                    for (idx in 0 until count) {
+                        val (jx, jy) = jitterPoint(card.jitter.toFloat())
+                        val x = (p.first + jx).coerceIn(0f, (sw - 1f).coerceAtLeast(0f))
+                        val y = (p.second + jy).coerceIn(0f, (sh - 1f).coerceAtLeast(0f))
+                        strokes.add(ClickFlowService.TimedTap(x, y, idx * step, hold))
+                    }
+                    val totalSpan = (count - 1) * step + hold
+                    if (count <= maxPerGesture && totalSpan <= 60_000L) {
+                        val ok = svc.tapSequence(strokes)
+                        if (!ok) log("✗ 连点派发失败［$name］（×$count）")
+                        svc.flashTap(p.first, p.second)
+                    } else {
+                        val chunks = strokes.chunked(maxPerGesture)
+                        val j = scope.launch {
+                            try {
+                                for ((ci, batch) in chunks.withIndex()) {
+                                    if (!isRunning) break
+                                    val base = batch.first().startMs
+                                    val relBatch = batch.map { it.copy(startMs = it.startMs - base) }
+                                    svc.tapSequence(relBatch)
+                                    svc.flashTap(relBatch.first().x, relBatch.first().y)
+                                    if (ci < chunks.lastIndex) {
+                                        val nextBase = chunks[ci + 1].first().startMs
+                                        delay((nextBase - base).coerceAtLeast(1L))
+                                    }
+                                }
+                            } catch (_: CancellationException) {
+                            }
+                        }
+                        bgJobs.add(j)
+                    }
+                    clearCache()
+                    log("连点［$name］ ×$count · 间隔 ${iv}ms · ${hold}ms（不阻塞）")
+                }
+                return Sig.NONE
+            }
+
+            "clickIf" -> {
+                if (card.snapId.isBlank()) {
+                    log("✗ click if：未绑定快照")
+                    return Sig.NONE
+                }
+                val snap = ctx.flow.snapshots.firstOrNull { it.id == card.snapId }
+                if (snap == null) {
+                    log("✗ click if：快照不存在")
+                    return Sig.NONE
+                }
+                val th = if (card.thresholdOverride > 0f) card.thresholdOverride else snap.threshold
+                val snapName = snap.name.takeIf { it.isNotBlank() } ?: snap.id
+                val hit = locate(snap, fresh = true, threshold = th, ctx = ctx)
+                if (hit == null) {
+                    log("click if 检测到［$snapName］ → 未检测到，跳过")
+                    return Sig.NONE
+                }
+                val (sw, sh) = screenSize()
+                val fw = sw.roundToInt(); val fh = sh.roundToInt()
+                if (card.dragMode) {
+                    val nameA = PointRefs.displayName(ctx.flow, card.ptA)
+                    val nameB = PointRefs.displayName(ctx.flow, card.ptB)
+                    val a = resolveClickIfPoint(card.ptA, snap, hit, fw, fh, ctx)
+                    val b = resolveClickIfPoint(card.ptB, snap, hit, fw, fh, ctx)
+                    if (a == null || b == null) {
+                        log("✗ click if 检测到［$snapName］ → 拖动［$nameA］->［$nameB］：坐标点无法解析")
+                        return Sig.NONE
+                    }
+                    val dur = card.dur.coerceAtLeast(1).toLong()
+                    val ok = svc.swipe(a.first, a.second, b.first, b.second, dur)
+                    if (!ok) log("✗ click if 拖动派发失败［$nameA］->［$nameB］")
+                    delay(dur)
+                    clearCache()
+                    log("click if 检测到［$snapName］ → 拖动［$nameA］->［$nameB］ · ${dur}ms")
+                } else {
+                    val nameA = PointRefs.displayName(ctx.flow, card.ptA)
+                    val p = resolveClickIfPoint(card.ptA, snap, hit, fw, fh, ctx)
+                    if (p == null) {
+                        log("✗ click if 检测到［$snapName］ → 点击［$nameA］：坐标点无法解析")
+                        return Sig.NONE
+                    }
+                    val (jx, jy) = jitterPoint(card.jitter.toFloat())
+                    val hold = card.dur.coerceAtLeast(1).toLong()
+                    val x = (p.first + jx).coerceIn(0f, (sw - 1f).coerceAtLeast(0f))
+                    val y = (p.second + jy).coerceIn(0f, (sh - 1f).coerceAtLeast(0f))
+                    if (!card.blocking) {
+                        pendingTaps.add(PendingTap(x, y, hold, "$snapName·$nameA"))
+                        if (pendingTaps.size >= 4) flushPendingTaps()
+                        return Sig.NONE
+                    }
+                    val ok = svc.tap(x, y, hold)
+                    if (!ok) log("✗ click if 点击派发失败［$nameA］")
+                    delay(hold)
+                    clearCache()
+                    svc.flashTap(x, y)
+                    log("click if 检测到［$snapName］ → 点击［$nameA］ @(${x.roundToInt()},${y.roundToInt()}) · ${hold}ms")
+                }
                 return Sig.NONE
             }
 
@@ -236,7 +442,7 @@ class FlowRunner(
                 if (!hasCond && !limits) {
                     log("while 1：无限循环（靠 break 或停止键退出）")
                 } else {
-                    log("while 开始：${whileTitle(card)}")
+                    log("while 开始：${whileTitle(card, ctx)}")
                 }
                 while (true) {
                     checkActive()
@@ -249,23 +455,31 @@ class FlowRunner(
                         break
                     }
                     if (hasCond) {
-                        val ok = evalCond(card)
+                        val ok = evalCond(card, ctx)
                         if (!ok) {
-                            log("while ${condText(card)} 不成立，退出（共 $rounds 轮）")
+                            log("while ${condText(card, ctx)} 不成立，退出（共 $rounds 轮）")
                             break
                         }
                     }
+                    val roundStart = System.currentTimeMillis()
                     rounds++
-                    val sig = execList(card.body)
+                    val sig = execList(card.body, ctx)
                     if (sig == Sig.BREAK) {
                         log("while 收到 break（共 $rounds 轮）")
                         break
                     }
                     if (sig == Sig.STOP) break
                     if (card.intervalMs > 0) {
-                        delay(card.intervalMs.toLong())
-                        clearCache()
+                        val remain = card.intervalMs.toLong() - (System.currentTimeMillis() - roundStart)
+                        if (remain > 0L) delay(remain)
+                    } else if (!hasCond && card.body.isEmpty()) {
+                        // 空体无限循环避免占满 CPU 影响停止响应
+                        delay(16L)
+                    } else {
+                        kotlinx.coroutines.yield()
                     }
+                    // 每轮结束清缓存，避免无动作/无间隔的循环下一轮一直复用旧截图
+                    clearCache()
                 }
                 return Sig.NONE
             }
@@ -279,13 +493,13 @@ class FlowRunner(
                 val iv = if (card.intervalMs > 0) card.intervalMs.toLong() else 100L
                 while (true) {
                     checkActive()
-                    val ok = evalCond(card)
+                    val ok = evalCond(card, ctx)
                     if (ok) {
-                        log("等待直到 ${condText(card)} → 成立（等待 ${System.currentTimeMillis() - t0}ms）")
+                        log("等待直到 ${condText(card, ctx)} → 成立（等待 ${System.currentTimeMillis() - t0}ms）")
                         break
                     }
                     if (card.maxTimeMs > 0 && System.currentTimeMillis() - t0 >= card.maxTimeMs) {
-                        log("等待直到 ${condText(card)} → 超时 ${card.maxTimeMs}ms，继续")
+                        log("等待直到 ${condText(card, ctx)} → 超时 ${card.maxTimeMs}ms，继续")
                         break
                     }
                     delay(iv)
@@ -305,23 +519,23 @@ class FlowRunner(
 
     // ---------------- 条件 / 快照查找 ----------------
 
-    private suspend fun evalCond(card: Card): Boolean {
+    private suspend fun evalCond(card: Card, ctx: ExecCtx): Boolean {
         if (card.snapId.isBlank()) return false
-        val snap = flow.snapshots.firstOrNull { it.id == card.snapId } ?: return false
+        val snap = ctx.flow.snapshots.firstOrNull { it.id == card.snapId } ?: return false
         val th = if (card.thresholdOverride > 0f) card.thresholdOverride else snap.threshold
-        val found = locate(snap, fresh = true, threshold = th) != null
+        val found = locate(snap, fresh = true, threshold = th, ctx = ctx) != null
         return if (card.notFound) !found else found
     }
 
-    private fun condText(card: Card): String {
-        val snap = flow.snapshots.firstOrNull { it.id == card.snapId }
+    private fun condText(card: Card, ctx: ExecCtx): String {
+        val snap = ctx.flow.snapshots.firstOrNull { it.id == card.snapId }
         val nm = snap?.name?.takeIf { it.isNotBlank() } ?: "未绑定快照"
         return (if (card.notFound) "未检测到" else "检测到") + "［$nm］"
     }
 
-    private fun whileTitle(card: Card): String {
+    private fun whileTitle(card: Card, ctx: ExecCtx): String {
         val parts = ArrayList<String>()
-        if (card.snapId.isNotBlank()) parts.add(condText(card))
+        if (card.snapId.isNotBlank()) parts.add(condText(card, ctx))
         if (card.maxRounds > 0) parts.add("循环次数<${card.maxRounds}")
         if (card.maxTimeMs > 0) parts.add("运行时间<${formatMs(card.maxTimeMs)}")
         if (card.intervalMs > 0) parts.add("每轮间隔≥${formatMs(card.intervalMs)}")
@@ -336,13 +550,15 @@ class FlowRunner(
      * fresh=true 总是重新截图查找并刷新缓存；fresh=false 优先用当前屏幕缓存。
      * 成功且 conf>=threshold 才返回并写入缓存，否则缓存 null 返回 null。
      */
-    private suspend fun locate(snap: Snapshot, fresh: Boolean, threshold: Float): Find? {
-        if (!fresh && matchCache.containsKey(snap.id)) return matchCache[snap.id]
-        if (!resolving.add(snap.id)) return null
+    private suspend fun locate(snap: Snapshot, fresh: Boolean, threshold: Float, ctx: ExecCtx): Find? {
+        val cacheKey = Triple(ctx.ctxKey, snap.id, threshold)
+        if (!fresh && matchCache.containsKey(cacheKey)) return matchCache[cacheKey]
+        val resolveKey = ctx.ctxKey to snap.id
+        if (!resolving.add(resolveKey)) return null
         try {
-            val tpl = if (snap.file.isNotEmpty()) getSnap(snap.file) else null
+            val tpl = if (snap.file.isNotEmpty()) getSnap(snap.file, ctx.imgDir) else null
             if (tpl == null) {
-                if (!fresh) matchCache[snap.id] = null
+                if (!fresh) matchCache[cacheKey] = null
                 return null
             }
             checkActive()
@@ -368,9 +584,9 @@ class FlowRunner(
             checkActive()
             val fw = frame.width
             val fh = frame.height
-            val roi = resolveRoi(snap, fw, fh)
+            val roi = resolveRoi(snap, fw, fh, ctx)
             if (roi == null) {
-                matchCache[snap.id] = null
+                matchCache[cacheKey] = null
                 return null
             }
             val finder = cachedFinder ?: TemplateFinder(frame).also { cachedFinder = it }
@@ -388,14 +604,14 @@ class FlowRunner(
             val nm = snap.name.takeIf { it.isNotBlank() } ?: snap.id
             val res = if (f != null) "命中 ${String.format(java.util.Locale.US, "%.2f", f.conf)}" else "未命中"
             log("⏱ 识别［$nm］ 截图 ${capMs}ms · 建索引 ${buildMs}ms · 查找 ${findMs}ms · $res · 框 ${roi.width()}×${roi.height()}")
-            matchCache[snap.id] = f
+            matchCache[cacheKey] = f
             return f
         } finally {
-            resolving.remove(snap.id)
+            resolving.remove(resolveKey)
         }
     }
 
-    private suspend fun resolveRoi(snap: Snapshot, fw: Int, fh: Int): Rect? {
+    private suspend fun resolveRoi(snap: Snapshot, fw: Int, fh: Int, ctx: ExecCtx): Rect? {
         if (!snap.roiBound) {
             val l = Math.round(snap.rx * fw)
             val t = Math.round(snap.ry * fh)
@@ -403,8 +619,8 @@ class FlowRunner(
             val h = Math.round(snap.rh * fh).coerceAtLeast(1)
             return Rect(l, t, l + w, t + h)
         }
-        val a = resolvePoint(snap.roiA, fw, fh) ?: return null
-        val b = resolvePoint(snap.roiB, fw, fh) ?: return null
+        val a = resolvePoint(snap.roiA, fw, fh, ctx) ?: return null
+        val b = resolvePoint(snap.roiB, fw, fh, ctx) ?: return null
         val l = min(a.first, b.first).roundToInt()
         val t = min(a.second, b.second).roundToInt()
         val r = max(a.first, b.first).roundToInt()
@@ -413,28 +629,42 @@ class FlowRunner(
         return Rect(l, t, r, bt)
     }
 
+    /** click if 优先复用刚命中的快照坐标来解析其相对点，避免重复查找或阈值覆盖误差 */
+    private suspend fun resolveClickIfPoint(ref: String, owner: Snapshot, hit: Find, fw: Int, fh: Int, ctx: ExecCtx): Pair<Float, Float>? {
+        val rel = PointRefs.parseRel(ref)
+        if (rel != null && rel.first == owner.id) {
+            val rp = owner.rel(rel.second) ?: return null
+            val tpl = getSnap(owner.file, ctx.imgDir) ?: return null
+            val x = (hit.left + tpl.width / 2f + rp.dx).coerceIn(0f, (fw - 1).toFloat())
+            val y = (hit.top + tpl.height / 2f + rp.dy).coerceIn(0f, (fh - 1).toFloat())
+            return x to y
+        }
+        return resolvePoint(ref, fw, fh, ctx)
+    }
+
     /** 解析坐标点引用 → 整屏 px；无法解析（未绑定/快照未找到）返回 null */
-    private suspend fun resolvePoint(ref: String, fw: Int, fh: Int): Pair<Float, Float>? {
+    private suspend fun resolvePoint(ref: String, fw: Int, fh: Int, ctx: ExecCtx): Pair<Float, Float>? {
         if (ref.isBlank()) return null
         val absId = PointRefs.parseAbs(ref)
         if (absId != null) {
-            val p = flow.points.firstOrNull { it.id == absId } ?: return null
+            val p = ctx.flow.points.firstOrNull { it.id == absId } ?: return null
             return (p.x * fw).coerceIn(0f, (fw - 1).toFloat()) to (p.y * fh).coerceIn(0f, (fh - 1).toFloat())
         }
         val rel = PointRefs.parseRel(ref) ?: return null
-        val owner = flow.snapshots.firstOrNull { it.id == rel.first } ?: return null
+        val owner = ctx.flow.snapshots.firstOrNull { it.id == rel.first } ?: return null
         val rp = owner.rel(rel.second) ?: return null
-        val f = locate(owner, fresh = false, threshold = owner.threshold) ?: return null
-        val tpl = getSnap(owner.file) ?: return null
+        val f = locate(owner, fresh = false, threshold = owner.threshold, ctx = ctx) ?: return null
+        val tpl = getSnap(owner.file, ctx.imgDir) ?: return null
         val x = (f.left + tpl.width / 2f + rp.dx).coerceIn(0f, (fw - 1).toFloat())
         val y = (f.top + tpl.height / 2f + rp.dy).coerceIn(0f, (fh - 1).toFloat())
         return x to y
     }
 
-    private fun getSnap(file: String): Bitmap? {
-        snapCache[file]?.let { return it }
-        val b = store.loadSnapshot(file) ?: return null
-        snapCache[file] = b
+    private fun getSnap(file: String, imgDir: File): Bitmap? {
+        val key = imgDir.absolutePath to file
+        snapCache[key]?.let { return it }
+        val b = store.loadSnapshotFrom(imgDir, file) ?: return null
+        snapCache[key] = b
         return b
     }
 

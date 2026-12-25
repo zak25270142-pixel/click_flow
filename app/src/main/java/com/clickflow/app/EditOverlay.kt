@@ -195,7 +195,7 @@ class EditOverlay(private val svc: ClickFlowService, private val store: FlowStor
             gravity = Gravity.CENTER_HORIZONTAL
         }
         fun btn(label: String, onTap: () -> Unit): TextView {
-            val t = BarUi.textItem(svc, label, hPadDp = 8, vPadDp = 8, onTap = onTap)
+            val t = BarUi.textItem(svc, label, hPadDp = 5, vPadDp = 5, onTap = onTap)
             content.addView(t, wwc)
             return t
         }
@@ -203,6 +203,7 @@ class EditOverlay(private val svc: ClickFlowService, private val store: FlowStor
         actionBtn1 = btn("采样") { startSampling() }
         actionBtn2 = btn("快照") { openSnapshotList() }
         deleteBtn = btn("删除") { toggleDeleteMode() }
+        content.addView(BarUi.divider(svc))
         svc.moveEyeToEditContent(content)
         fun arrow(left: Boolean, onTap: () -> Unit): BarUi.ArrowView {
             val a = BarUi.arrow(svc, left)
@@ -213,13 +214,17 @@ class EditOverlay(private val svc: ClickFlowService, private val store: FlowStor
         undoBtn = arrow(true) { doUndo() }
         redoBtn = arrow(false) { doRedo() }
         updateUndoButtons()
+        content.addView(BarUi.divider(svc))
         btn("存档") { saveArchive() }
         btn("流程") {
             save()
             hide(restoreMainBar = false)
             svc.openProgrammingFromEdit(anchorX, anchorY, anchorCenterX)
         }
-        btn("返回") { hide() }
+        content.addView(BarUi.divider(svc))
+        btn("返回") { hide() }.apply {
+            setTextColor(0xFF93C5FD.toInt())
+        }
 
         toolbar = content
         if (!svc.enterEditMode(content)) {
@@ -253,11 +258,25 @@ class EditOverlay(private val svc: ClickFlowService, private val store: FlowStor
         val db = deleteBtn
         if (db != null) {
             if (deleteMode) {
-                db.setTextColor(0xFFFF3B30.toInt())
-                db.setShadowLayer(8f * svc.resources.displayMetrics.density, 0f, 0f, 0xFFFF3B30.toInt())
+                db.setTextColor(Color.WHITE)
+                db.setShadowLayer(0f, 0f, 0f, 0)
+                val pill = GradientDrawable().apply {
+                    cornerRadius = BarUi.barPx(svc, 9).toFloat()
+                    setColor(0xFFDC2626.toInt())
+                }
+                db.background = android.graphics.drawable.InsetDrawable(
+                    pill,
+                    BarUi.barPx(svc, 2),
+                    BarUi.barPx(svc, 1),
+                    BarUi.barPx(svc, 2),
+                    BarUi.barPx(svc, 1)
+                )
+                db.setPadding(BarUi.barPx(svc, 5), BarUi.barPx(svc, 5), BarUi.barPx(svc, 5), BarUi.barPx(svc, 5))
             } else {
                 db.setTextColor(BarUi.TEXT)
                 db.setShadowLayer(0f, 0f, 0f, 0)
+                db.background = null
+                db.setPadding(BarUi.barPx(svc, 5), BarUi.barPx(svc, 5), BarUi.barPx(svc, 5), BarUi.barPx(svc, 5))
             }
         }
     }
@@ -451,6 +470,10 @@ class EditOverlay(private val svc: ClickFlowService, private val store: FlowStor
 
     private fun saveArchive() {
         save()
+        if (store.editingFuncId != null) {
+            svc.toastX("func「${flow.name}」已保存")
+            return
+        }
         val info = store.activeInfo()
         if (info != null) {
             store.saveToActive()
@@ -584,7 +607,7 @@ class EditOverlay(private val svc: ClickFlowService, private val store: FlowStor
             ),
             columns = 1,
             leadingActions = listOf(
-                ActionSpec("删除", 0xFFD92D20.toInt(), 0xFFFFE9E7.toInt()) { _ ->
+                ActionSpec("删除", 0xFF991B1B.toInt(), 0xFFFEE2E2.toInt()) { _ ->
                     closeInputDialog()
                     pushUndo()
                     flow.points.removeAll { it.id == p.id }
@@ -664,7 +687,7 @@ class EditOverlay(private val svc: ClickFlowService, private val store: FlowStor
                             id = id,
                             name = store.uniqueSnapshotName(flow),
                             file = file,
-                            threshold = 0.85f,
+                            threshold = AppPrefs.getDefaults(svc).snapThreshold,
                             roiBound = false,
                             rx = nx, ry = ny, rw = nw, rh = nh,
                             tx = nx, ty = ny, tw = nw, th = nh
@@ -711,7 +734,7 @@ class EditOverlay(private val svc: ClickFlowService, private val store: FlowStor
     }
 
     private fun removeLib() { removeView(libPanel); libPanel = null }
-    private fun removeDetail() { removeView(detailPanel); detailPanel = null }
+    private fun removeDetail() { closeInputDialog(); removeView(detailPanel); detailPanel = null }
     private fun removePicker() {
         removeView(pickerPanel)
         pickerPanel = null
@@ -731,8 +754,71 @@ class EditOverlay(private val svc: ClickFlowService, private val store: FlowStor
         return lp
     }
 
+    private data class PopupPalette(
+        val scrim: Int,
+        val cardBg: Int,
+        val cardStroke: Int,
+        val divider: Int,
+        val text: Int,
+        val sub: Int,
+        val muted: Int,
+        val inputBg: Int,
+        val inputStroke: Int,
+        val closeBg: Int,
+        val choiceBg: Int,
+        val choiceFg: Int,
+        val choiceStroke: Int,
+        val btnBg: Int,
+        val dangerBg: Int,
+        val dangerFg: Int,
+        val dangerStroke: Int
+    )
+
+    private fun popupPalette(): PopupPalette = if (AppPrefs.isDark(svc)) {
+        PopupPalette(
+            scrim = 0xCC04070C.toInt(),
+            cardBg = 0xFF16202E.toInt(),
+            cardStroke = 0xFF475569.toInt(),
+            divider = 0xFF334155.toInt(),
+            text = 0xFFF1F5F9.toInt(),
+            sub = 0xFFCBD5E1.toInt(),
+            muted = 0xFF94A3B8.toInt(),
+            inputBg = 0xFF0F172A.toInt(),
+            inputStroke = 0xFF475569.toInt(),
+            closeBg = 0xFF1E293B.toInt(),
+            choiceBg = 0xFF172554.toInt(),
+            choiceFg = 0xFFBFDBFE.toInt(),
+            choiceStroke = 0xFF60A5FA.toInt(),
+            btnBg = 0xFF1E293B.toInt(),
+            dangerBg = 0xFF450A0A.toInt(),
+            dangerFg = 0xFFFCA5A5.toInt(),
+            dangerStroke = 0xFFEF4444.toInt()
+        )
+    } else {
+        PopupPalette(
+            scrim = 0xB30B1118.toInt(),
+            cardBg = Color.WHITE,
+            cardStroke = 0xFF94A3B8.toInt(),
+            divider = 0xFFCBD5E1.toInt(),
+            text = 0xFF0F172A.toInt(),
+            sub = 0xFF334155.toInt(),
+            muted = 0xFF475569.toInt(),
+            inputBg = 0xFFF8FAFC.toInt(),
+            inputStroke = 0xFF94A3B8.toInt(),
+            closeBg = 0xFFF1F5F9.toInt(),
+            choiceBg = 0xFFDBEAFE.toInt(),
+            choiceFg = 0xFF1E3A8A.toInt(),
+            choiceStroke = 0xFF2563EB.toInt(),
+            btnBg = Color.WHITE,
+            dangerBg = 0xFFFEE2E2.toInt(),
+            dangerFg = 0xFF991B1B.toInt(),
+            dangerStroke = 0xFFDC2626.toInt()
+        )
+    }
+
     private fun openPointPicker(title: String, excludeSnap: String? = null, onPick: (String) -> Unit) {
         removePicker()
+        val pal = popupPalette()
         val d = svc.resources.displayMetrics.density
         fun px(v: Float) = (v * d + 0.5f).toInt()
         val opts = PointRefs.allPoints(flow).filter { opt ->
@@ -740,35 +826,62 @@ class EditOverlay(private val svc: ClickFlowService, private val store: FlowStor
             excludeSnap == null || rel == null || rel.first != excludeSnap
         }
         val root = FrameLayout(svc).apply {
-            setBackgroundColor(0x99000000.toInt())
+            setBackgroundColor(pal.scrim)
             isClickable = true
             setOnClickListener { removePicker() }
         }
         val card = LinearLayout(svc).apply {
             orientation = LinearLayout.VERTICAL
             background = GradientDrawable().apply {
-                cornerRadius = px(16f).toFloat()
-                setColor(Color.WHITE)
+                cornerRadius = px(18f).toFloat()
+                setColor(pal.cardBg)
+                setStroke(px(1.3f).coerceAtLeast(1), pal.cardStroke)
             }
-            setPadding(px(14f), px(12f), px(14f), px(10f))
+            setPadding(px(16f), px(14f), px(16f), px(12f))
             isClickable = true
             setOnClickListener { }
         }
-        val tv = TextView(svc).apply {
+        val head = LinearLayout(svc).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, 0, 0, px(10f))
+        }
+        head.addView(View(svc).apply {
+            background = GradientDrawable().apply {
+                cornerRadius = px(2f).toFloat()
+                setColor(0xFF2563EB.toInt())
+            }
+        }, LinearLayout.LayoutParams(px(4f), px(18f)).apply { marginEnd = px(8f) })
+        head.addView(TextView(svc).apply {
             text = title
-            textSize = 15f
-            setTextColor(0xFF14181F.toInt())
+            textSize = 15.5f
+            setTextColor(pal.text)
             setTypeface(typeface, android.graphics.Typeface.BOLD)
             includeFontPadding = false
-            setPadding(0, 0, 0, px(6f))
-        }
-        card.addView(tv)
+        }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        head.addView(TextView(svc).apply {
+            text = "✕"
+            textSize = 14f
+            gravity = Gravity.CENTER
+            setTextColor(pal.sub)
+            background = GradientDrawable().apply {
+                cornerRadius = px(14f).toFloat()
+                setColor(pal.closeBg)
+                setStroke(px(1f).coerceAtLeast(1), pal.cardStroke)
+            }
+            minWidth = px(28f)
+            minHeight = px(28f)
+            setOnClickListener { removePicker() }
+        })
+        card.addView(head)
+        card.addView(View(svc).apply { setBackgroundColor(pal.divider) },
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, px(1f).coerceAtLeast(1)))
         if (opts.isEmpty()) {
             card.addView(TextView(svc).apply {
-                text = "暂无可用坐标点（回编辑层用「取点」创建）"
+                text = "暂无可用坐标点（回编辑层用「+点」创建）"
                 textSize = 13f
-                setTextColor(0xFF5C6675.toInt())
-                setPadding(0, px(8f), 0, px(8f))
+                setTextColor(pal.muted)
+                setPadding(0, px(14f), 0, px(10f))
             })
         } else {
             val list = LinearLayout(svc).apply { orientation = LinearLayout.VERTICAL }
@@ -776,11 +889,13 @@ class EditOverlay(private val svc: ClickFlowService, private val store: FlowStor
                 list.addView(TextView(svc).apply {
                     text = o.label
                     textSize = 13.5f
-                    setTextColor(0xFF16224A.toInt())
-                    setPadding(px(10f), px(10f), px(10f), px(10f))
+                    setTextColor(pal.choiceFg)
+                    setTypeface(typeface, android.graphics.Typeface.BOLD)
+                    setPadding(px(12f), px(10f), px(12f), px(10f))
                     background = GradientDrawable().apply {
-                        cornerRadius = px(9f).toFloat()
-                        setColor(0xFFE8EEFF.toInt())
+                        cornerRadius = px(10f).toFloat()
+                        setColor(pal.choiceBg)
+                        setStroke(px(1.2f).coerceAtLeast(1), pal.choiceStroke)
                     }
                     setOnClickListener {
                         val cb = pickerCallback
@@ -788,16 +903,37 @@ class EditOverlay(private val svc: ClickFlowService, private val store: FlowStor
                         cb?.invoke(o.ref)
                     }
                 }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                    topMargin = px(6f)
+                    topMargin = px(7f)
                 })
             }
-            val sc = ScrollView(svc).apply { isFillViewport = false; addView(list) }
+            val sc = ScrollView(svc).apply { isFillViewport = false; isVerticalScrollBarEnabled = false; addView(list) }
             val h = if (opts.size > 6) (svc.displaySize().second * 0.42f).toInt() else ViewGroup.LayoutParams.WRAP_CONTENT
-            card.addView(sc, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, h))
+            card.addView(sc, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, h).apply {
+                topMargin = px(4f)
+            })
         }
-        val cardW = (svc.resources.displayMetrics.widthPixels * 0.86f).toInt()
+        val foot = LinearLayout(svc).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.END
+            setPadding(0, px(12f), 0, 0)
+        }
+        foot.addView(TextView(svc).apply {
+            text = "取消"
+            textSize = 13f
+            setTextColor(pal.text)
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            setPadding(px(18f), px(8f), px(18f), px(8f))
+            background = GradientDrawable().apply {
+                cornerRadius = px(10f).toFloat()
+                setColor(pal.btnBg)
+                setStroke(px(1.2f).coerceAtLeast(1), pal.cardStroke)
+            }
+            setOnClickListener { removePicker() }
+        })
+        card.addView(foot)
+        val cardW = (svc.resources.displayMetrics.widthPixels * 0.88f).toInt()
         root.addView(card, FrameLayout.LayoutParams(cardW, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply {
-            topMargin = px(96f)
+            topMargin = px(92f)
         })
         try {
             wm.addView(root, panelLp())
@@ -810,12 +946,13 @@ class EditOverlay(private val svc: ClickFlowService, private val store: FlowStor
 
     private fun openSnapshotList() {
         closeAllPanels()
+        val pal = popupPalette()
         val d = svc.resources.displayMetrics.density
         fun px(v: Float) = (v * d + 0.5f).toInt()
         val (_, shi) = svc.displaySize()
 
         val root = FrameLayout(svc).apply {
-            setBackgroundColor(0x99000000.toInt())
+            setBackgroundColor(pal.scrim)
             isClickable = true
             setOnClickListener { removeLib() }
         }
@@ -823,7 +960,8 @@ class EditOverlay(private val svc: ClickFlowService, private val store: FlowStor
             orientation = LinearLayout.VERTICAL
             background = GradientDrawable().apply {
                 cornerRadius = px(18f).toFloat()
-                setColor(Color.WHITE)
+                setColor(pal.cardBg)
+                setStroke(px(1.3f).coerceAtLeast(1), pal.cardStroke)
             }
             setPadding(px(16f), px(14f), px(16f), px(12f))
             isClickable = true
@@ -840,65 +978,84 @@ class EditOverlay(private val svc: ClickFlowService, private val store: FlowStor
         val head = LinearLayout(svc).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, 0, 0, px(10f))
         }
-        head.addView(tv("快照", 16f, 0xFF14181F.toInt(), true), LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-        head.addView(tv("✕", 17f, 0xFF5C6675.toInt()).apply {
-            setPadding(px(12f), px(4f), px(2f), px(8f))
+        head.addView(View(svc).apply {
+            background = GradientDrawable().apply {
+                cornerRadius = px(2f).toFloat()
+                setColor(0xFFEA580C.toInt())
+            }
+        }, LinearLayout.LayoutParams(px(4f), px(18f)).apply { marginEnd = px(8f) })
+        head.addView(tv("快照", 16f, pal.text, true), LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        head.addView(tv("✕", 14f, pal.sub, true).apply {
+            gravity = Gravity.CENTER
+            background = GradientDrawable().apply {
+                cornerRadius = px(14f).toFloat()
+                setColor(pal.closeBg)
+                setStroke(px(1f).coerceAtLeast(1), pal.cardStroke)
+            }
+            minWidth = px(28f)
+            minHeight = px(28f)
             setOnClickListener { removeLib() }
         })
         card.addView(head)
+        card.addView(View(svc).apply { setBackgroundColor(pal.divider) },
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, px(1f).coerceAtLeast(1)))
 
         if (flow.snapshots.isEmpty()) {
-            card.addView(tv("暂无快照（点「采样」拍一张）", 13f, 0xFF5C6675.toInt()).apply {
-                setPadding(0, px(12f), 0, px(12f))
+            card.addView(tv("暂无快照（点「采样」拍一张）", 13f, pal.muted).apply {
+                setPadding(0, px(14f), 0, px(14f))
             })
         } else {
             val list = LinearLayout(svc).apply { orientation = LinearLayout.VERTICAL }
             for (s in flow.snapshots.toList()) {
                 if (list.childCount > 0) {
-                    list.addView(View(svc).apply { setBackgroundColor(0xFFE7EAF0.toInt()) },
-                        LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 1))
+                    list.addView(View(svc).apply { setBackgroundColor(pal.divider) },
+                        LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, px(1f).coerceAtLeast(1)))
                 }
                 val row = LinearLayout(svc).apply {
                     orientation = LinearLayout.HORIZONTAL
                     gravity = Gravity.CENTER_VERTICAL
-                    setPadding(0, px(9f), 0, px(9f))
+                    setPadding(0, px(10f), 0, px(10f))
                 }
                 val thumb = ImageView(svc).apply {
                     scaleType = ImageView.ScaleType.FIT_CENTER
                     background = GradientDrawable().apply {
-                        cornerRadius = px(6f).toFloat()
-                        setColor(0xFFF2F4F7.toInt())
+                        cornerRadius = px(8f).toFloat()
+                        setColor(pal.inputBg)
+                        setStroke(px(1f).coerceAtLeast(1), pal.inputStroke)
                     }
                     setPadding(px(2f), px(2f), px(2f), px(2f))
                     store.loadSnapshot(s.file)?.let { setImageBitmap(it) }
                 }
                 row.addView(thumb, LinearLayout.LayoutParams(px(56f), px(40f)))
-                row.addView(tv(s.name.takeIf { it.isNotBlank() } ?: s.id, 13.5f, 0xFF14181F.toInt(), true).apply {
+                row.addView(tv(s.name.takeIf { it.isNotBlank() } ?: s.id, 13.5f, pal.text, true).apply {
                     maxLines = 1
                     ellipsize = TextUtils.TruncateAt.END
                 }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
                     marginStart = px(10f)
+                    marginEnd = px(6f)
                 })
-                fun pill(label: String, fg: Int, bg: Int, onTap: () -> Unit): TextView =
+                fun pill(label: String, fg: Int, bg: Int, border: Int, onTap: () -> Unit): TextView =
                     tv(label, 11.5f, fg, true).apply {
                         setPadding(px(9f), px(6f), px(9f), px(6f))
                         background = GradientDrawable().apply {
                             cornerRadius = px(8f).toFloat()
                             setColor(bg)
+                            setStroke(px(1.2f).coerceAtLeast(1), border)
                         }
                         setOnClickListener { onTap() }
                     }
-                row.addView(pill("预览", 0xFF2F6BFF.toInt(), 0xFFE8EEFF.toInt()) {
+                row.addView(pill("预览", pal.choiceFg, pal.choiceBg, pal.choiceStroke) {
                     startPreview(s.id)
                 })
-                row.addView(pill("编辑", 0xFF1B2430.toInt(), 0xFFF2F4F7.toInt()) {
+                row.addView(pill("编辑", pal.text, pal.btnBg, pal.cardStroke) {
                     removeLib()
                     openSnapshotDetail(s.id)
                 }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                     marginStart = px(5f)
                 })
-                row.addView(pill("删除", 0xFFD92D20.toInt(), 0xFFFFE9E7.toInt()) {
+                row.addView(pill("删除", pal.dangerFg, pal.dangerBg, pal.dangerStroke) {
                     pushUndo()
                     flow.snapshots.removeAll { it.id == s.id }
                     Flow.sanitizeReferences(flow)
@@ -911,22 +1068,23 @@ class EditOverlay(private val svc: ClickFlowService, private val store: FlowStor
                 })
                 list.addView(row)
             }
-            val sc = ScrollView(svc).apply { isFillViewport = false; addView(list) }
+            val sc = ScrollView(svc).apply { isFillViewport = false; isVerticalScrollBarEnabled = false; addView(list) }
             val h = if (flow.snapshots.size > 4) (shi * 0.45f).toInt() else ViewGroup.LayoutParams.WRAP_CONTENT
             card.addView(sc, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, h).apply {
-                topMargin = px(6f)
+                topMargin = px(4f)
             })
         }
         val foot = LinearLayout(svc).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.END
-            setPadding(0, px(10f), 0, 0)
+            setPadding(0, px(12f), 0, 0)
         }
-        foot.addView(tv("关闭", 13f, 0xFF1B2430.toInt(), true).apply {
-            setPadding(px(18f), px(8f), px(18f), px(8f))
+        foot.addView(tv("关闭", 13f, pal.text, true).apply {
+            setPadding(px(20f), px(8f), px(20f), px(8f))
             background = GradientDrawable().apply {
                 cornerRadius = px(10f).toFloat()
-                setColor(0xFFF2F4F7.toInt())
+                setColor(pal.btnBg)
+                setStroke(px(1.2f).coerceAtLeast(1), pal.cardStroke)
             }
             setOnClickListener { removeLib() }
         })
@@ -946,6 +1104,7 @@ class EditOverlay(private val svc: ClickFlowService, private val store: FlowStor
 
     private fun openSnapshotDetail(snapId: String) {
         val orig = flow.snapshots.firstOrNull { it.id == snapId } ?: return
+        val pal = popupPalette()
         closeInputDialog()
         removePicker(); removeDetail(); removeLib()
         val work = orig.copy()
@@ -956,20 +1115,21 @@ class EditOverlay(private val svc: ClickFlowService, private val store: FlowStor
         val sh = shi.toFloat()
 
         val root = FrameLayout(svc).apply {
-            setBackgroundColor(0x99000000.toInt())
+            setBackgroundColor(pal.scrim)
             isClickable = true
         }
         val card = LinearLayout(svc).apply {
             orientation = LinearLayout.VERTICAL
             background = GradientDrawable().apply {
                 cornerRadius = px(18f).toFloat()
-                setColor(Color.WHITE)
+                setColor(pal.cardBg)
+                setStroke(px(1.3f).coerceAtLeast(1), pal.cardStroke)
             }
-            setPadding(px(16f), px(14f), px(16f), px(12f))
+            setPadding(px(16f), px(14f), px(16f), px(14f))
             isClickable = true
             setOnClickListener { }
         }
-        val scroll = ScrollView(svc).apply { isFillViewport = false }
+        val scroll = ScrollView(svc).apply { isFillViewport = false; isVerticalScrollBarEnabled = false }
         scroll.addView(card, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
         val cardW = (svc.resources.displayMetrics.widthPixels * 0.93f).toInt()
         val cardH = (shi * 0.52f).toInt()
@@ -989,22 +1149,22 @@ class EditOverlay(private val svc: ClickFlowService, private val store: FlowStor
             setText(value)
             textSize = 14f
             setSingleLine(true)
-            setTextColor(0xFF14181F.toInt())
+            setTextColor(pal.text)
             inputType = if (decimal) InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL
                 else InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_SIGNED
             background = GradientDrawable().apply {
-                cornerRadius = px(8f).toFloat()
-                setColor(0xFFF2F4F7.toInt())
-                setStroke(px(1f).coerceAtLeast(1), 0xFFDCE1E8.toInt())
+                cornerRadius = px(9f).toFloat()
+                setColor(pal.inputBg)
+                setStroke(px(1.1f).coerceAtLeast(1), pal.inputStroke)
             }
-            setPadding(px(8f), px(8f), px(8f), px(8f))
+            setPadding(px(9f), px(8f), px(9f), px(8f))
         }
         fun row4(labels: List<String>, values: List<String>): List<EditText> {
             val row = LinearLayout(svc).apply { orientation = LinearLayout.HORIZONTAL }
             val eds = ArrayList<EditText>(4)
             for (k in labels.indices) {
                 val col = LinearLayout(svc).apply { orientation = LinearLayout.VERTICAL }
-                col.addView(tv(labels[k], 10.5f, 0xFF6B7280.toInt()).apply { setPadding(px(2f), 0, 0, px(2f)) })
+                col.addView(tv(labels[k], 10.5f, pal.muted).apply { setPadding(px(2f), 0, 0, px(2f)) })
                 val et = makeEdit(values[k], false)
                 col.addView(et)
                 eds.add(et)
@@ -1020,58 +1180,75 @@ class EditOverlay(private val svc: ClickFlowService, private val store: FlowStor
         val head = LinearLayout(svc).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, 0, 0, px(10f))
         }
-        head.addView(tv("快照设置", 16f, 0xFF14181F.toInt(), true), LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-        head.addView(tv("✕", 17f, 0xFF5C6675.toInt()).apply {
-            setPadding(px(12f), px(4f), px(2f), px(8f))
+        head.addView(View(svc).apply {
+            background = GradientDrawable().apply {
+                cornerRadius = px(2f).toFloat()
+                setColor(0xFFEA580C.toInt())
+            }
+        }, LinearLayout.LayoutParams(px(4f), px(18f)).apply { marginEnd = px(8f) })
+        head.addView(tv("快照设置", 16f, pal.text, true), LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        head.addView(tv("✕", 13.5f, pal.sub, true).apply {
+            gravity = Gravity.CENTER
+            background = GradientDrawable().apply {
+                cornerRadius = px(14f).toFloat()
+                setColor(pal.closeBg)
+                setStroke(px(1f).coerceAtLeast(1), pal.cardStroke)
+            }
+            minWidth = px(28f)
+            minHeight = px(28f)
             setOnClickListener { removeDetail() }
         })
         card.addView(head)
+        card.addView(View(svc).apply { setBackgroundColor(pal.divider) },
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, px(1f).coerceAtLeast(1)))
 
-        card.addView(tv("名称", 11.5f, 0xFF5C6675.toInt()).apply { setPadding(0, px(10f), 0, px(3f)) })
+        card.addView(tv("名称", 11.5f, pal.sub, true).apply { setPadding(0, px(10f), 0, px(3f)) })
         val nameEt = EditText(svc).apply {
             setText(work.name)
             textSize = 14f
             setSingleLine(true)
-            setTextColor(0xFF14181F.toInt())
+            setTextColor(pal.text)
             inputType = InputType.TYPE_CLASS_TEXT
             background = GradientDrawable().apply {
-                cornerRadius = px(8f).toFloat()
-                setColor(0xFFF2F4F7.toInt())
-                setStroke(px(1f).coerceAtLeast(1), 0xFFDCE1E8.toInt())
+                cornerRadius = px(9f).toFloat()
+                setColor(pal.inputBg)
+                setStroke(px(1.1f).coerceAtLeast(1), pal.inputStroke)
             }
             setPadding(px(10f), px(8f), px(10f), px(8f))
         }
         card.addView(nameEt)
 
-        card.addView(tv("阈值（0.50 ~ 1.00）", 11.5f, 0xFF5C6675.toInt()).apply { setPadding(0, px(8f), 0, px(3f)) })
+        card.addView(tv("阈值（0.50 ~ 1.00）", 11.5f, pal.sub, true).apply { setPadding(0, px(8f), 0, px(3f)) })
         val thrEt = makeEdit(String.format(Locale.US, "%.2f", work.threshold), true)
         card.addView(thrEt)
 
-        card.addView(tv("查找范围", 12.5f, 0xFF374151.toInt(), true).apply { setPadding(0, px(12f), 0, px(2f)) })
+        card.addView(tv("查找范围", 12.5f, pal.sub, true).apply { setPadding(0, px(12f), 0, px(2f)) })
         val swRoi = Switch(svc).apply {
             text = "绑定两点（关闭 = 定死在拍快照时的框）"
             textSize = 12.5f
-            setTextColor(0xFF14181F.toInt())
+            setTextColor(pal.text)
             isChecked = work.roiBound
             setPadding(0, px(4f), 0, px(2f))
         }
         card.addView(swRoi)
 
-        val fixX = Math.round(work.rx * sw).coerceIn(0, swi - 1)
-        val fixY = Math.round(work.ry * sh).coerceIn(0, shi - 1)
-        val fixW = Math.round(work.rw * sw).coerceAtMost(swi - fixX)
-        val fixH = Math.round(work.rh * sh).coerceAtMost(shi - fixY)
+        val fixX = Math.round(work.rx * sw).coerceIn(0, (swi - 1).coerceAtLeast(0))
+        val fixY = Math.round(work.ry * sh).coerceIn(0, (shi - 1).coerceAtLeast(0))
+        val fixW = Math.round(work.rw * sw).coerceAtMost((swi - fixX).coerceAtLeast(0))
+        val fixH = Math.round(work.rh * sh).coerceAtMost((shi - fixY).coerceAtLeast(0))
         val fixVals = listOf(fixX, fixY, fixW, fixH).map { it.toString() }
         val eFix = row4(listOf("X", "Y", "宽", "高"), fixVals)
 
         fun bindText(isA: Boolean): String =
             "点 ${if (isA) "A" else "B"}：" + PointRefs.displayName(flow, if (isA) work.roiA else work.roiB)
-        fun selectRow(t: String): TextView = tv(t, 13f, 0xFF16224A.toInt(), true).apply {
-            setPadding(px(10f), px(9f), px(10f), px(9f))
+        fun selectRow(t: String): TextView = tv(t, 13f, pal.choiceFg, true).apply {
+            setPadding(px(11f), px(9f), px(11f), px(9f))
             background = GradientDrawable().apply {
                 cornerRadius = px(9f).toFloat()
-                setColor(0xFFE8EEFF.toInt())
+                setColor(pal.choiceBg)
+                setStroke(px(1.2f).coerceAtLeast(1), pal.choiceStroke)
             }
         }
         val btnA = selectRow(bindText(true))
@@ -1095,7 +1272,7 @@ class EditOverlay(private val svc: ClickFlowService, private val store: FlowStor
             topMargin = px(6f)
         })
 
-        card.addView(tv("相对坐标点（偏移 = 相对快照中心的 px）", 12.5f, 0xFF374151.toInt(), true).apply {
+        card.addView(tv("相对坐标点（偏移 = 相对快照中心的 px）", 12.5f, pal.sub, true).apply {
             setPadding(0, px(12f), 0, px(2f))
         })
         val relList = LinearLayout(svc).apply { orientation = LinearLayout.VERTICAL }
@@ -1140,7 +1317,7 @@ class EditOverlay(private val svc: ClickFlowService, private val store: FlowStor
         rebuildRels = lbl@{
             relList.removeAllViews()
             if (orig.rels.isEmpty()) {
-                relList.addView(tv("暂无相对坐标点", 12f, 0xFF98A2B3.toInt()).apply { setPadding(0, px(6f), 0, px(6f)) })
+                relList.addView(tv("暂无相对坐标点", 12f, pal.muted).apply { setPadding(0, px(6f), 0, px(6f)) })
                 return@lbl
             }
             for (rp in orig.rels.toList()) {
@@ -1150,22 +1327,23 @@ class EditOverlay(private val svc: ClickFlowService, private val store: FlowStor
                     setPadding(0, px(7f), 0, px(7f))
                 }
                 val col = LinearLayout(svc).apply { orientation = LinearLayout.VERTICAL }
-                col.addView(tv(rp.name.takeIf { it.isNotBlank() } ?: rp.id, 13f, 0xFF14181F.toInt(), true))
-                col.addView(tv("偏移 (${fmtNum(rp.dx)}, ${fmtNum(rp.dy)}) px", 11.5f, 0xFF5C6675.toInt()).apply {
+                col.addView(tv(rp.name.takeIf { it.isNotBlank() } ?: rp.id, 13f, pal.text, true))
+                col.addView(tv("偏移 (${fmtNum(rp.dx)}, ${fmtNum(rp.dy)}) px", 11.5f, pal.muted).apply {
                     setPadding(0, px(2f), 0, 0)
                 })
                 row.addView(col, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-                fun pillBtn(label: String, fg: Int, bg: Int, onTap: () -> Unit): TextView =
+                fun pillBtn(label: String, fg: Int, bg: Int, strokeCol: Int, onTap: () -> Unit): TextView =
                     tv(label, 12f, fg, true).apply {
-                        setPadding(px(9f), px(6f), px(9f), px(6f))
+                        setPadding(px(10f), px(6f), px(10f), px(6f))
                         background = GradientDrawable().apply {
                             cornerRadius = px(8f).toFloat()
                             setColor(bg)
+                            setStroke(px(1.1f).coerceAtLeast(1), strokeCol)
                         }
                         setOnClickListener { onTap() }
                     }
-                row.addView(pillBtn("编辑", 0xFF1B2430.toInt(), 0xFFF2F4F7.toInt()) { openRelDialog(rp) })
-                row.addView(pillBtn("删除", 0xFFD92D20.toInt(), 0xFFFFE9E7.toInt()) {
+                row.addView(pillBtn("编辑", pal.text, pal.btnBg, pal.cardStroke) { openRelDialog(rp) })
+                row.addView(pillBtn("删除", pal.dangerFg, pal.dangerBg, pal.dangerStroke) {
                     pushUndo()
                     orig.rels.remove(rp)
                     Flow.sanitizeReferences(flow)
@@ -1179,12 +1357,13 @@ class EditOverlay(private val svc: ClickFlowService, private val store: FlowStor
             }
         }
         rebuildRels()
-        card.addView(tv("＋ 添加相对坐标点", 12.5f, 0xFF2F6BFF.toInt(), true).apply {
+        card.addView(tv("＋ 添加相对坐标点", 12.5f, pal.choiceFg, true).apply {
             gravity = Gravity.CENTER
             setPadding(0, px(9f), 0, px(9f))
             background = GradientDrawable().apply {
                 cornerRadius = px(9f).toFloat()
-                setColor(0xFFE8EEFF.toInt())
+                setColor(pal.choiceBg)
+                setStroke(px(1.2f).coerceAtLeast(1), pal.choiceStroke)
             }
             setOnClickListener { openRelDialog(null) }
         }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
@@ -1205,19 +1384,21 @@ class EditOverlay(private val svc: ClickFlowService, private val store: FlowStor
             gravity = Gravity.END
             setPadding(0, px(14f), 0, 0)
         }
-        foot.addView(tv("关闭", 13f, 0xFF1B2430.toInt(), true).apply {
+        foot.addView(tv("关闭", 13.5f, pal.text, true).apply {
             setPadding(px(16f), px(9f), px(16f), px(9f))
             background = GradientDrawable().apply {
                 cornerRadius = px(10f).toFloat()
-                setColor(0xFFF2F4F7.toInt())
+                setColor(pal.btnBg)
+                setStroke(px(1.2f).coerceAtLeast(1), pal.cardStroke)
             }
             setOnClickListener { removeDetail() }
         })
-        foot.addView(tv("保存", 13f, Color.WHITE, true).apply {
-            setPadding(px(18f), px(9f), px(18f), px(9f))
+        foot.addView(tv("保存", 13.5f, Color.WHITE, true).apply {
+            setPadding(px(20f), px(9f), px(20f), px(9f))
             background = GradientDrawable().apply {
                 cornerRadius = px(10f).toFloat()
-                setColor(BarUi.ACCENT)
+                setColor(0xFF2563EB.toInt())
+                setStroke(px(1.2f).coerceAtLeast(1), 0xFF1E3A8A.toInt())
             }
             setOnClickListener {
                 val nm = nameEt.text.toString().trim()
@@ -1293,6 +1474,7 @@ class EditOverlay(private val svc: ClickFlowService, private val store: FlowStor
             } catch (_: Throwable) {}
             try { wm.removeView(v) } catch (_: Throwable) {}
         }
+        try { inputCleanup?.invoke() } catch (_: Throwable) {}
         inputPanel = null
         inputCleanup = null
     }
@@ -1308,11 +1490,12 @@ class EditOverlay(private val svc: ClickFlowService, private val store: FlowStor
         onSave: (List<String>) -> Boolean
     ) {
         closeInputDialog()
+        val pal = popupPalette()
         val d = svc.resources.displayMetrics.density
         fun px(v: Float) = (v * d + 0.5f).toInt()
 
         val root = FrameLayout(svc).apply {
-            setBackgroundColor(0x99000000.toInt())
+            setBackgroundColor(pal.scrim)
             isClickable = true
             setOnClickListener { closeInputDialog() }
         }
@@ -1320,30 +1503,65 @@ class EditOverlay(private val svc: ClickFlowService, private val store: FlowStor
             orientation = LinearLayout.VERTICAL
             background = GradientDrawable().apply {
                 cornerRadius = px(18f).toFloat()
-                setColor(Color.WHITE)
+                setColor(pal.cardBg)
+                setStroke(px(1.3f).coerceAtLeast(1), pal.cardStroke)
             }
-            setPadding(px(16f), px(14f), px(16f), px(12f))
+            setPadding(px(16f), px(14f), px(16f), px(14f))
             isClickable = true
             setOnClickListener { }
         }
-        root.addView(card, FrameLayout.LayoutParams((svc.resources.displayMetrics.widthPixels * 0.9f).toInt(), ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply {
+        val dialogScroll = ScrollView(svc).apply {
+            isFillViewport = false
+            isVerticalScrollBarEnabled = false
+            addView(card, ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        }
+        root.addView(dialogScroll, FrameLayout.LayoutParams((svc.resources.displayMetrics.widthPixels * 0.9f).toInt(), ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply {
             topMargin = px(64f)
+            bottomMargin = px(24f)
         })
 
-        card.addView(TextView(svc).apply {
+        val head = LinearLayout(svc).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, 0, 0, px(10f))
+        }
+        head.addView(View(svc).apply {
+            background = GradientDrawable().apply {
+                cornerRadius = px(2f).toFloat()
+                setColor(0xFF2563EB.toInt())
+            }
+        }, LinearLayout.LayoutParams(px(4f), px(18f)).apply { marginEnd = px(8f) })
+        head.addView(TextView(svc).apply {
             text = title
             textSize = 16f
-            setTextColor(0xFF14181F.toInt())
+            setTextColor(pal.text)
             setTypeface(typeface, android.graphics.Typeface.BOLD)
             includeFontPadding = false
+        }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        head.addView(TextView(svc).apply {
+            text = "✕"
+            textSize = 14f
+            gravity = Gravity.CENTER
+            setTextColor(pal.sub)
+            background = GradientDrawable().apply {
+                cornerRadius = px(14f).toFloat()
+                setColor(pal.closeBg)
+                setStroke(px(1f).coerceAtLeast(1), pal.cardStroke)
+            }
+            minWidth = px(28f)
+            minHeight = px(28f)
+            setOnClickListener { closeInputDialog() }
         })
+        card.addView(head)
+        card.addView(View(svc).apply { setBackgroundColor(pal.divider) },
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, px(1f).coerceAtLeast(1)))
         if (!message.isNullOrBlank()) {
             card.addView(TextView(svc).apply {
                 text = message
-                textSize = 11.5f
-                setTextColor(0xFF5C6675.toInt())
+                textSize = 12f
+                setTextColor(pal.muted)
                 setLineSpacing(px(3f).toFloat(), 1f)
-                setPadding(0, px(6f), 0, px(8f))
+                setPadding(0, px(8f), 0, px(4f))
             })
         }
         if (!previewFile.isNullOrBlank()) {
@@ -1354,10 +1572,11 @@ class EditOverlay(private val svc: ClickFlowService, private val store: FlowStor
                     setImageBitmap(bmp)
                     background = GradientDrawable().apply {
                         cornerRadius = px(10f).toFloat()
-                        setColor(0xFFF2F4F7.toInt())
+                        setColor(pal.inputBg)
+                        setStroke(px(1f).coerceAtLeast(1), pal.inputStroke)
                     }
                     setPadding(px(4f), px(4f), px(4f), px(4f))
-                }, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, px(150f)).apply {
+                }, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, px(148f)).apply {
                     topMargin = px(10f)
                 })
             }
@@ -1368,7 +1587,7 @@ class EditOverlay(private val svc: ClickFlowService, private val store: FlowStor
         while (i < fields.size) {
             val row = LinearLayout(svc).apply {
                 orientation = LinearLayout.HORIZONTAL
-                setPadding(0, px(4f), 0, 0)
+                setPadding(0, px(10f), 0, 0)
             }
             for (col in 0 until columns) {
                 if (i >= fields.size) break
@@ -1376,15 +1595,16 @@ class EditOverlay(private val svc: ClickFlowService, private val store: FlowStor
                 val colBox = LinearLayout(svc).apply { orientation = LinearLayout.VERTICAL }
                 colBox.addView(TextView(svc).apply {
                     text = f.label
-                    textSize = 11.5f
-                    setTextColor(0xFF5C6675.toInt())
+                    textSize = 12f
+                    setTextColor(pal.sub)
+                    setTypeface(typeface, android.graphics.Typeface.BOLD)
                     includeFontPadding = false
-                    setPadding(px(2f), 0, 0, px(3f))
+                    setPadding(px(2f), 0, 0, px(4f))
                 })
                 val et = EditText(svc).apply {
                     setText(f.value)
                     textSize = 14f
-                    setTextColor(0xFF14181F.toInt())
+                    setTextColor(pal.text)
                     setSingleLine(true)
                     inputType = when {
                         f.decimal -> InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL
@@ -1392,11 +1612,11 @@ class EditOverlay(private val svc: ClickFlowService, private val store: FlowStor
                         else -> InputType.TYPE_CLASS_TEXT
                     }
                     background = GradientDrawable().apply {
-                        cornerRadius = px(9f).toFloat()
-                        setColor(0xFFF2F4F7.toInt())
-                        setStroke(px(1f).coerceAtLeast(1), 0xFFDCE1E8.toInt())
+                        cornerRadius = px(10f).toFloat()
+                        setColor(pal.inputBg)
+                        setStroke(px(1.2f).coerceAtLeast(1), pal.inputStroke)
                     }
-                    setPadding(px(10f), px(9f), px(10f), px(9f))
+                    setPadding(px(12f), px(10f), px(12f), px(10f))
                     setSelection(text.length)
                 }
                 edits.add(et)
@@ -1412,8 +1632,9 @@ class EditOverlay(private val svc: ClickFlowService, private val store: FlowStor
         if (choices.isNotEmpty()) {
             card.addView(TextView(svc).apply {
                 text = "或覆盖已有存档"
-                textSize = 11.5f
-                setTextColor(0xFF5C6675.toInt())
+                textSize = 12f
+                setTextColor(pal.muted)
+                setTypeface(typeface, android.graphics.Typeface.BOLD)
                 includeFontPadding = false
                 setPadding(px(2f), px(12f), 0, px(4f))
             })
@@ -1421,13 +1642,15 @@ class EditOverlay(private val svc: ClickFlowService, private val store: FlowStor
                 card.addView(TextView(svc).apply {
                     text = label
                     textSize = 13f
-                    setTextColor(0xFF16224A.toInt())
+                    setTextColor(pal.choiceFg)
+                    setTypeface(typeface, android.graphics.Typeface.BOLD)
                     maxLines = 1
                     ellipsize = TextUtils.TruncateAt.END
-                    setPadding(px(12f), px(9f), px(12f), px(9f))
+                    setPadding(px(12f), px(10f), px(12f), px(10f))
                     background = GradientDrawable().apply {
                         cornerRadius = px(10f).toFloat()
-                        setColor(0xFFE8EEFF.toInt())
+                        setColor(pal.choiceBg)
+                        setStroke(px(1.2f).coerceAtLeast(1), pal.choiceStroke)
                     }
                     setOnClickListener {
                         if (action()) closeInputDialog()
@@ -1441,18 +1664,20 @@ class EditOverlay(private val svc: ClickFlowService, private val store: FlowStor
         val foot = LinearLayout(svc).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.END
-            setPadding(0, px(14f), 0, 0)
+            setPadding(0, px(16f), 0, 0)
         }
         for ((ai, act) in leadingActions.withIndex()) {
             foot.addView(TextView(svc).apply {
                 text = act.label
                 textSize = 13f
-                setTextColor(act.fg)
+                setTextColor(pal.dangerFg)
+                setTypeface(typeface, android.graphics.Typeface.BOLD)
                 gravity = Gravity.CENTER
                 setPadding(px(14f), px(9f), px(14f), px(9f))
                 background = GradientDrawable().apply {
                     cornerRadius = px(10f).toFloat()
-                    setColor(act.bg)
+                    setColor(pal.dangerBg)
+                    setStroke(px(1.2f).coerceAtLeast(1), pal.dangerStroke)
                 }
                 setOnClickListener {
                     val vals = edits.map { it.text.toString() }
@@ -1462,36 +1687,41 @@ class EditOverlay(private val svc: ClickFlowService, private val store: FlowStor
                 if (ai > 0) marginStart = px(6f)
             })
         }
+        if (leadingActions.isNotEmpty()) {
+            foot.addView(View(svc), LinearLayout.LayoutParams(0, 1, 1f))
+        }
         foot.addView(TextView(svc).apply {
             text = "取消"
             textSize = 13f
-            setTextColor(0xFF1B2430.toInt())
+            setTextColor(pal.text)
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
             gravity = Gravity.CENTER
             setPadding(px(16f), px(9f), px(16f), px(9f))
             background = GradientDrawable().apply {
                 cornerRadius = px(10f).toFloat()
-                setColor(0xFFF2F4F7.toInt())
+                setColor(pal.btnBg)
+                setStroke(px(1.2f).coerceAtLeast(1), pal.cardStroke)
             }
             setOnClickListener { closeInputDialog() }
-        }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-            if (leadingActions.isNotEmpty()) marginStart = px(6f)
         })
         foot.addView(TextView(svc).apply {
             text = "保存"
             textSize = 13f
             setTextColor(Color.WHITE)
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
             gravity = Gravity.CENTER
             setPadding(px(18f), px(9f), px(18f), px(9f))
             background = GradientDrawable().apply {
                 cornerRadius = px(10f).toFloat()
-                setColor(BarUi.ACCENT)
+                setColor(0xFF2563EB.toInt())
+                setStroke(px(1.2f).coerceAtLeast(1), 0xFF1E3A8A.toInt())
             }
             setOnClickListener {
                 val vals = edits.map { it.text.toString() }
                 if (onSave(vals)) closeInputDialog()
             }
         }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-            marginStart = px(6f)
+            marginStart = px(8f)
         })
         card.addView(foot)
 
@@ -1526,15 +1756,24 @@ class EditOverlay(private val svc: ClickFlowService, private val store: FlowStor
         if (Math.abs(v - Math.round(v)) < 0.005f) Math.round(v).toString() else String.format(Locale.US, "%.2f", v).trimEnd('0').trimEnd('.')
 }
 
-/** 坐标点标记绘制（编辑层与只读布局预览共用） */
+/** 坐标点标记绘制（编辑层与只读布局预览共用）：短名/编号直接居中画在圆内，长名使用高对比带白边胶囊 */
 class MarkerArt(private val dp: Float) {
-    private val COL_POINT = 0xFF3BE08E.toInt()
-    private val CORE = 1.6f
-    private val HALO_EXTRA = 1.6f
+    // 普通点击（+点）：透明内底 + 深夹浅（墨绿夹淡绿）
+    private val COL_POINT_DARK = 0xF514532D.toInt()
+    private val COL_POINT_LIGHT = 0xFA86EFAC.toInt()
+    private val COL_POINT_TEXT = 0xFFDCFCE7.toInt()
+
+    // 快照瞄准点：透明内底 + 深夹浅（暗橙夹橙色）
+    private val COL_ANCHOR_DARK = 0xF57C2D12.toInt()
+    private val COL_ANCHOR_LIGHT = 0xFAFB923C.toInt()
+    private val COL_ANCHOR_TEXT = 0xFFFFEDD5.toInt()
+
+    private val COL_SELECT = 0xFF38BDF8.toInt()
+    private val POINT_NUM_REGEX = Regex("^点(\\d{1,3})$")
 
     private val halo = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
-        color = 0xCC0B1118.toInt()
+        color = COL_POINT_DARK
         strokeCap = Paint.Cap.ROUND
     }
     private val stroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -1542,30 +1781,176 @@ class MarkerArt(private val dp: Float) {
         strokeCap = Paint.Cap.ROUND
     }
     private val fill = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+    private val textStroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeJoin = Paint.Join.ROUND
+        strokeCap = Paint.Cap.ROUND
+        typeface = android.graphics.Typeface.DEFAULT_BOLD
+        textAlign = Paint.Align.CENTER
+        color = COL_POINT_DARK
+    }
     private val textFill = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
         typeface = android.graphics.Typeface.DEFAULT_BOLD
         textAlign = Paint.Align.CENTER
     }
-    private val textStroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+    private val pillBg = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+        color = 0xE60F172A.toInt()
+    }
+    private val pillBorder = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
-        typeface = android.graphics.Typeface.DEFAULT_BOLD
-        textAlign = Paint.Align.CENTER
+        strokeWidth = 1f * dp
+        color = 0x80FFFFFF.toInt()
+    }
+    private val pillRect = RectF()
+
+    /** 统一半径：普通点与快照相对锚点占用完全相同的空间 */
+    private fun markerRadius(sel: Boolean): Float = (if (sel) 12.5f else 11.5f) * dp
+
+    /** 把「点1」→「1」或 1~2 字短名提取出来直接画进圆圈中间；长名称返回 null 走外部标签 */
+    fun compactCenterLabel(name: String): String? {
+        val clean = name.trim()
+        val m = POINT_NUM_REGEX.matchEntire(clean)
+        if (m != null) return m.groupValues[1]
+        return if (clean.length in 1..2) clean else null
     }
 
-    private fun withAlpha(color: Int, alpha: Int): Int = (color and 0x00FFFFFF) or (alpha shl 24)
-
-    fun drawLabel(c: Canvas, s: String, cx: Float, cy: Float, sizeSp: Float) {
+    /** 绘制带深色细描边的居中文字，确保全透明背景在深/浅/花底色上均清晰可读 */
+    private fun drawOutlinedCenterText(
+        c: Canvas,
+        s: String,
+        cx: Float,
+        cy: Float,
+        sizeSp: Float,
+        fillColor: Int,
+        outlineColor: Int
+    ) {
         val sz = sizeSp * dp
-        textFill.textSize = sz
         textStroke.textSize = sz
-        textStroke.color = 0xE60B1118.toInt()
-        textStroke.strokeWidth = sz * 0.30f
-        textFill.color = Color.WHITE
+        textStroke.strokeWidth = 3.0f * dp
+        textStroke.color = outlineColor
+        textFill.textSize = sz
+        textFill.color = fillColor
         val fm = textFill.fontMetrics
         val by = cy - (fm.ascent + fm.descent) / 2f
-        c.drawText(s, cx, cy, textStroke)
-        c.drawText(s, cx, cy, textFill)
+        c.drawText(s, cx, by, textStroke)
+        c.drawText(s, cx, by, textFill)
+    }
+
+    /** 绘制「深夹浅」双层高对比环（外缘深、中芯浅、内缘深） */
+    private fun drawContrastRing(c: Canvas, cx: Float, cy: Float, r: Float, darkColor: Int, lightColor: Int) {
+        halo.color = darkColor
+        halo.strokeWidth = 4.6f * dp
+        c.drawCircle(cx, cy, r, halo)
+        stroke.color = lightColor
+        stroke.strokeWidth = 2.2f * dp
+        c.drawCircle(cx, cy, r, stroke)
+    }
+
+    fun drawLabel(c: Canvas, s: String, cx: Float, cy: Float, sizeSp: Float, borderColor: Int = 0x80FFFFFF.toInt()) {
+        val sz = sizeSp * dp
+        textFill.textSize = sz
+        textFill.color = Color.WHITE
+        val fm = textFill.fontMetrics
+        val tw = textFill.measureText(s)
+        val padH = 7f * dp
+        val padV = 3f * dp
+        val halfH = (fm.descent - fm.ascent) / 2f + padV
+        pillRect.set(cx - tw / 2f - padH, cy - halfH, cx + tw / 2f + padH, cy + halfH)
+        c.drawRoundRect(pillRect, halfH, halfH, pillBg)
+        pillBorder.color = borderColor
+        pillBorder.strokeWidth = 1f * dp
+        c.drawRoundRect(pillRect, halfH, halfH, pillBorder)
+        val by = cy - (fm.ascent + fm.descent) / 2f
+        c.drawText(s, cx, by, textFill)
+    }
+
+    /** 绘制作用于普通「+点」的圆形标记（透明内底 + 墨绿夹淡绿环 + 居中编号，无刻线） */
+    private fun drawOrdinaryPoint(c: Canvas, cx: Float, cy: Float, r: Float, centerText: String?, sel: Boolean) {
+        if (sel) {
+            stroke.color = COL_SELECT
+            stroke.strokeWidth = 1.9f * dp
+            c.drawCircle(cx, cy, r + 3.4f * dp, stroke)
+        }
+        drawContrastRing(c, cx, cy, r, COL_POINT_DARK, COL_POINT_LIGHT)
+        if (centerText != null) {
+            val sz = if (centerText.length == 1) 11f else 9f
+            drawOutlinedCenterText(c, centerText, cx, cy, sz, COL_POINT_TEXT, COL_POINT_DARK)
+        } else {
+            // 极小双色中心点，尽量不遮挡下方目标图标
+            fill.color = COL_POINT_DARK
+            c.drawCircle(cx, cy, 3.0f * dp, fill)
+            fill.color = COL_POINT_LIGHT
+            c.drawCircle(cx, cy, 1.8f * dp, fill)
+        }
+    }
+
+    /** 绘制作用于快照相对锚点的克制型瞄准点（与普通点同半径 + 透明内底 + 暗橙夹橙色环 + 内收短刻线） */
+    fun drawAnchorMarker(c: Canvas, cx: Float, cy: Float, name: String, sel: Boolean, h: Float) {
+        val centerTxt = compactCenterLabel(name)
+        val r = markerRadius(sel)
+        // 四向短刻线紧贴圆环内外，总占用空间与普通点完全一致
+        val tickInset = when {
+            centerTxt == null -> 4.8f
+            centerTxt.length >= 2 -> 1.4f
+            else -> 3.4f
+        }
+        val tickIn = r - tickInset * dp
+        val tickOut = r + 1.5f * dp
+
+        if (sel) {
+            stroke.color = COL_SELECT
+            stroke.strokeWidth = 1.9f * dp
+            c.drawCircle(cx, cy, r + 3.4f * dp, stroke)
+        }
+        drawContrastRing(c, cx, cy, r, COL_ANCHOR_DARK, COL_ANCHOR_LIGHT)
+
+        // 四向细准星刻线（暗橙夹橙色，与环一致）
+        halo.color = COL_ANCHOR_DARK
+        halo.strokeWidth = 3.2f * dp
+        c.drawLine(cx - tickOut, cy, cx - tickIn, cy, halo)
+        c.drawLine(cx + tickIn, cy, cx + tickOut, cy, halo)
+        c.drawLine(cx, cy - tickOut, cx, cy - tickIn, halo)
+        c.drawLine(cx, cy + tickIn, cx, cy + tickOut, halo)
+        stroke.color = COL_ANCHOR_LIGHT
+        stroke.strokeWidth = 1.35f * dp
+        c.drawLine(cx - tickOut, cy, cx - tickIn, cy, stroke)
+        c.drawLine(cx + tickIn, cy, cx + tickOut, cy, stroke)
+        c.drawLine(cx, cy - tickOut, cx, cy - tickIn, stroke)
+        c.drawLine(cx, cy + tickIn, cx, cy + tickOut, stroke)
+
+        if (centerTxt != null) {
+            val sz = if (centerTxt.length == 1) 10.5f else 8.8f
+            drawOutlinedCenterText(c, centerTxt, cx, cy, sz, COL_ANCHOR_TEXT, COL_ANCHOR_DARK)
+        } else {
+            fill.color = COL_ANCHOR_DARK
+            c.drawCircle(cx, cy, 3.2f * dp, fill)
+            fill.color = COL_ANCHOR_LIGHT
+            c.drawCircle(cx, cy, 2.0f * dp, fill)
+            drawLabel(c, name, cx, (cy + r + 14f * dp).coerceAtMost(h - 10f * dp), 10.5f, 0xCCFB923C.toInt())
+        }
+    }
+
+    /** 绘制干脆利落的四角 L 型取景折角（无笨重大圆球） */
+    fun drawCornerBrackets(c: Canvas, l: Float, t: Float, r: Float, b: Float, armLen: Float, color: Int) {
+        val len = armLen.coerceAtMost(min(r - l, b - t) / 2.2f).coerceAtLeast(5f * dp)
+        fun pass(p: Paint) {
+            // 左上
+            c.drawLine(l, t, l + len, t, p); c.drawLine(l, t, l, t + len, p)
+            // 右上
+            c.drawLine(r - len, t, r, t, p); c.drawLine(r, t, r, t + len, p)
+            // 左下
+            c.drawLine(l, b - len, l, b, p); c.drawLine(l, b, l + len, b, p)
+            // 右下
+            c.drawLine(r - len, b, r, b, p); c.drawLine(r, b - len, r, b, p)
+        }
+        halo.color = 0xEE0B1118.toInt()
+        halo.strokeWidth = 5.6f * dp
+        pass(halo)
+        stroke.color = color
+        stroke.strokeWidth = 3.2f * dp
+        pass(stroke)
     }
 
     fun drawAll(c: Canvas, flow: Flow, selectedPointId: String?, w: Float, h: Float) {
@@ -1574,19 +1959,13 @@ class MarkerArt(private val dp: Float) {
             val cx = p.x * w
             val cy = p.y * h
             val sel = p.id == selectedPointId
-            val r = (if (sel) 13.5f else 11.5f) * dp
-            fill.color = withAlpha(COL_POINT, if (sel) 0x55 else 0x24)
-            c.drawCircle(cx, cy, r, fill)
-            halo.color = 0xCC0B1118.toInt()
-            halo.strokeWidth = (CORE + HALO_EXTRA) * dp
-            c.drawCircle(cx, cy, r, halo)
-            stroke.color = COL_POINT
-            stroke.strokeWidth = (if (sel) 2f else CORE) * dp
-            c.drawCircle(cx, cy, r, stroke)
-            fill.color = COL_POINT
-            c.drawCircle(cx, cy, 2.4f * dp, fill)
             val nm = p.name.takeIf { it.isNotBlank() } ?: p.id
-            drawLabel(c, nm, cx, (cy + r + 15f * dp).coerceAtMost(h - 8f * dp), 11.5f)
+            val centerTxt = compactCenterLabel(nm)
+            val r = markerRadius(sel)
+            drawOrdinaryPoint(c, cx, cy, r, centerTxt, sel)
+            if (centerTxt == null) {
+                drawLabel(c, nm, cx, (cy + r + 14f * dp).coerceAtMost(h - 10f * dp), 10.5f, 0xCC86EFAC.toInt())
+            }
         }
     }
 }
@@ -1607,68 +1986,82 @@ class LayoutPreviewView(private val svc: ClickFlowService, private val flow: Flo
     private data class TapFlash(val x: Float, val y: Float, val at: Long)
     private data class LocateFlash(val found: Boolean, val l: Float, val t: Float, val r: Float, val b: Float, val at: Long, val frameSeq: Int)
 
+    private val dashedHalo = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        color = 0xDD0B1118.toInt()
+        strokeWidth = 2.6f * dp
+        pathEffect = DashPathEffect(floatArrayOf(6f * dp, 4f * dp), 0f)
+    }
     private val dashed = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
-        color = 0xFF000000.toInt()
-        strokeWidth = 1f * dp
-        pathEffect = DashPathEffect(floatArrayOf(5f * dp, 3f * dp), 0f)
+        color = Color.WHITE
+        strokeWidth = 1.4f * dp
+        pathEffect = DashPathEffect(floatArrayOf(6f * dp, 4f * dp), 0f)
+    }
+    private val crossHalo = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        color = 0xEE0B1118.toInt()
+        strokeWidth = 3.6f * dp
+        strokeCap = Paint.Cap.ROUND
     }
     private val cross = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
-        color = 0xFF000000.toInt()
-        strokeWidth = 1.8f * dp
+        color = Color.WHITE
+        strokeWidth = 1.7f * dp
+        strokeCap = Paint.Cap.ROUND
+    }
+    private val linkHalo = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        color = 0xCC0B1118.toInt()
+        strokeWidth = 3f * dp
         strokeCap = Paint.Cap.ROUND
     }
     private val link = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
-        color = 0xFFFFD400.toInt()
-        strokeWidth = 1f * dp
+        color = 0xFFFACC15.toInt()
+        strokeWidth = 1.5f * dp
         strokeCap = Paint.Cap.ROUND
-    }
-    private val anchorStroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.STROKE
-        color = 0xFFFF9500.toInt()
-        strokeCap = Paint.Cap.ROUND
-    }
-    private val anchorHalo = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.STROKE
-        color = 0xCC0B1118.toInt()
-        strokeCap = Paint.Cap.ROUND
-    }
-    private val anchorDot = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.FILL
-        color = 0xFFFF9500.toInt()
     }
     private val tapFill = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
-        color = 0x55FFD400
+        color = 0x44FACC15
+    }
+    private val tapHalo = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        color = 0xCC0B1118.toInt()
+        strokeWidth = 4.6f * dp
     }
     private val tapStroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
-        color = 0xFFFFD400.toInt()
-        strokeWidth = 2.5f * dp
-        strokeCap = Paint.Cap.ROUND
+        color = 0xFFFACC15.toInt()
+        strokeWidth = 2.4f * dp
     }
     private val tapDot = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
         color = Color.WHITE
     }
+    private val foundHalo = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        color = 0xCC0B1118.toInt()
+        strokeWidth = 4f * dp
+        pathEffect = DashPathEffect(floatArrayOf(7f * dp, 4f * dp), 0f)
+    }
     private val foundBox = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
         color = 0xFF22C55E.toInt()
-        strokeWidth = 2f * dp
-        pathEffect = DashPathEffect(floatArrayOf(6f * dp, 4f * dp), 0f)
+        strokeWidth = 2.2f * dp
+        pathEffect = DashPathEffect(floatArrayOf(7f * dp, 4f * dp), 0f)
     }
     private val xHalo = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
-        color = 0xCC0B1118.toInt()
-        strokeWidth = 5f * dp
+        color = 0xEE0B1118.toInt()
+        strokeWidth = 5.4f * dp
         strokeCap = Paint.Cap.ROUND
     }
     private val xStroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
-        color = 0xFFFF3B30.toInt()
-        strokeWidth = 2.5f * dp
+        color = 0xFFEF4444.toInt()
+        strokeWidth = 2.8f * dp
         strokeCap = Paint.Cap.ROUND
     }
 
@@ -1706,9 +2099,12 @@ class LayoutPreviewView(private val svc: ClickFlowService, private val flow: Flo
         for (s in flow.snapshots) {
             val l = s.tx * w; val t = s.ty * h
             val r = l + s.tw * w; val b = t + s.th * h
+            canvas.drawRect(l, t, r, b, dashedHalo)
             canvas.drawRect(l, t, r, b, dashed)
             val cx = (l + r) / 2f; val cy = (t + b) / 2f
             val arm = 7f * dp
+            canvas.drawLine(cx - arm, cy, cx + arm, cy, crossHalo)
+            canvas.drawLine(cx, cy - arm, cx, cy + arm, crossHalo)
             canvas.drawLine(cx - arm, cy, cx + arm, cy, cross)
             canvas.drawLine(cx, cy - arm, cx, cy + arm, cross)
         }
@@ -1717,24 +2113,10 @@ class LayoutPreviewView(private val svc: ClickFlowService, private val flow: Flo
             val cx = (s.tx + s.tw / 2f) * w; val cy = (s.ty + s.th / 2f) * h
             for (rp in s.rels) {
                 val x = cx + rp.dx; val y = cy + rp.dy
+                canvas.drawLine(x, y, cx, cy, linkHalo)
                 canvas.drawLine(x, y, cx, cy, link)
-                val rad = 10.5f * dp
-                val a = rad * 0.35f; val b = rad * 1.35f
-                anchorHalo.strokeWidth = 4.2f * dp
-                canvas.drawCircle(x, y, rad, anchorHalo)
-                canvas.drawLine(x - b, y, x - a, y, anchorHalo)
-                canvas.drawLine(x + a, y, x + b, y, anchorHalo)
-                canvas.drawLine(x, y - b, x, y - a, anchorHalo)
-                canvas.drawLine(x, y + a, x, y + b, anchorHalo)
-                anchorStroke.strokeWidth = 1.8f * dp
-                canvas.drawCircle(x, y, rad, anchorStroke)
-                canvas.drawLine(x - b, y, x - a, y, anchorStroke)
-                canvas.drawLine(x + a, y, x + b, y, anchorStroke)
-                canvas.drawLine(x, y - b, x, y - a, anchorStroke)
-                canvas.drawLine(x, y + a, x, y + b, anchorStroke)
-                canvas.drawCircle(x, y, 2.2f * dp, anchorDot)
                 val nm = rp.name.takeIf { it.isNotBlank() } ?: rp.id
-                art.drawLabel(canvas, nm, x, (y + rad + 15f * dp).coerceAtMost(h - 8f * dp), 11.5f)
+                art.drawAnchorMarker(canvas, x, y, nm, false, h)
             }
         }
         val now = SystemClock.uptimeMillis()
@@ -1747,12 +2129,14 @@ class LayoutPreviewView(private val svc: ClickFlowService, private val flow: Flo
             locList = locates.toList()
         }
         for (t in tapList) {
-            canvas.drawCircle(t.x, t.y, 16f * dp, tapFill)
-            canvas.drawCircle(t.x, t.y, 16f * dp, tapStroke)
-            canvas.drawCircle(t.x, t.y, 3f * dp, tapDot)
+            canvas.drawCircle(t.x, t.y, 17f * dp, tapFill)
+            canvas.drawCircle(t.x, t.y, 17f * dp, tapHalo)
+            canvas.drawCircle(t.x, t.y, 17f * dp, tapStroke)
+            canvas.drawCircle(t.x, t.y, 3.2f * dp, tapDot)
         }
         for (e in locList) {
             if (e.found) {
+                canvas.drawRect(e.l, e.t, e.r, e.b, foundHalo)
                 canvas.drawRect(e.l, e.t, e.r, e.b, foundBox)
             } else {
                 val arm = 11f * dp
@@ -1798,7 +2182,7 @@ class LayoutPreviewView(private val svc: ClickFlowService, private val flow: Flo
             val acx = (s.tx + s.tw / 2f) * w; val acy = (s.ty + s.th / 2f) * h
             for (rp in s.rels) {
                 val x = acx + rp.dx; val y = acy + rp.dy
-                addRect(out, x - 20f * dp, y - 20f * dp, x + 20f * dp, y + 20f * dp)
+                addRect(out, x - 23f * dp, y - 23f * dp, x + 23f * dp, y + 23f * dp)
                 val nm = rp.name.takeIf { it.isNotBlank() } ?: rp.id
                 val half = (nm.length.coerceAtLeast(1) * 6.5f + 6f) * dp
                 addRect(out, x - half, y + 10f * dp, x + half, y + 34f * dp)
@@ -1864,72 +2248,73 @@ class EditLayerView(
 
     private val framePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
-        color = 0xFFFF9500.toInt()
+        color = 0xFFF97316.toInt()
         strokeWidth = 2f * dp
         strokeCap = Paint.Cap.ROUND
     }
     private val frameHalo = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
-        color = 0xCC0B1118.toInt()
-        strokeWidth = 3.6f * dp
+        color = 0xDD0B1118.toInt()
+        strokeWidth = 3.8f * dp
         strokeCap = Paint.Cap.ROUND
     }
     private val frameFill = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
-        color = 0x26FF9500
-    }
-    private val handleFill = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.FILL
-        color = 0xFFFF9500.toInt()
+        color = 0x22F97316
     }
     private val previewBmpPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
         alpha = 140
     }
     private val previewTint = Paint().apply {
         style = Paint.Style.FILL
-        color = 0x4D2F6BFF
+        color = 0x3D2563EB
+    }
+    private val dashedHalo = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        color = 0xDD0B1118.toInt()
+        strokeWidth = 2.6f * dp
+        pathEffect = DashPathEffect(floatArrayOf(6f * dp, 4f * dp), 0f)
     }
     private val dashedBorder = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
-        color = 0xFF000000.toInt()
-        strokeWidth = 1f * dp
-        pathEffect = DashPathEffect(floatArrayOf(5f * dp, 3f * dp), 0f)
+        color = Color.WHITE
+        strokeWidth = 1.4f * dp
+        pathEffect = DashPathEffect(floatArrayOf(6f * dp, 4f * dp), 0f)
+    }
+    private val crossHalo = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        color = 0xEE0B1118.toInt()
+        strokeWidth = 3.6f * dp
+        strokeCap = Paint.Cap.ROUND
     }
     private val centerCross = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
-        color = 0xFF000000.toInt()
-        strokeWidth = 1.8f * dp
+        color = Color.WHITE
+        strokeWidth = 1.7f * dp
+        strokeCap = Paint.Cap.ROUND
+    }
+    private val linkHalo = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        color = 0xCC0B1118.toInt()
+        strokeWidth = 3f * dp
         strokeCap = Paint.Cap.ROUND
     }
     private val linkPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
-        color = 0xFFFFD400.toInt()
-        strokeWidth = 1f * dp
+        color = 0xFFFACC15.toInt()
+        strokeWidth = 1.5f * dp
         strokeCap = Paint.Cap.ROUND
+    }
+    private val roiHalo = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        color = 0xDD0B1118.toInt()
+        strokeWidth = 4f * dp
     }
     private val roiPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
-        color = 0xFF2F6BFF.toInt()
+        color = 0xFF3B82F6.toInt()
         strokeWidth = 2.2f * dp
         strokeCap = Paint.Cap.ROUND
-    }
-    private val roiHandleFill = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.FILL
-        color = 0xFF2F6BFF.toInt()
-    }
-    private val anchorStroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.STROKE
-        color = 0xFFFF9500.toInt()
-        strokeCap = Paint.Cap.ROUND
-    }
-    private val anchorHalo = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.STROKE
-        color = 0xCC0B1118.toInt()
-        strokeCap = Paint.Cap.ROUND
-    }
-    private val anchorDot = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.FILL
-        color = 0xFFFF9500.toInt()
     }
 
     private fun clamp(v: Float, lo: Float, hi: Float): Float = if (v < lo) lo else if (v > hi) hi else v
@@ -1952,76 +2337,55 @@ class EditLayerView(
             canvas.drawRect(l, t, rr, b, frameFill)
             canvas.drawRect(l, t, rr, b, frameHalo)
             canvas.drawRect(l, t, rr, b, framePaint)
-            for (pt in listOf(l to t, rr to t, l to b, rr to b)) {
-                canvas.drawCircle(pt.first, pt.second, 7f * dp, handleFill)
-                canvas.drawCircle(pt.first, pt.second, 7f * dp, frameHalo)
-            }
-            val tx = (l + 8f * dp).coerceAtMost(w - 60f * dp)
-            val ty = (t - 12f * dp).coerceAtLeast(28f * dp)
-            canvas.drawText("采样", tx, ty, Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                style = Paint.Style.FILL
-                color = Color.WHITE
-                textSize = 13f * dp
-                setShadowLayer(6f * dp, 0f, 0f, 0xCC000000.toInt())
-                typeface = android.graphics.Typeface.DEFAULT_BOLD
-            })
+            art.drawCornerBrackets(canvas, l, t, rr, b, 18f * dp, 0xFFFB923C.toInt())
+            art.drawLabel(
+                canvas, "采样",
+                (l + 28f * dp).coerceAtMost(w - 28f * dp),
+                (t + 16f * dp).coerceAtMost(b - 12f * dp),
+                10.5f,
+                0xCCFB923C.toInt()
+            )
         }
         canvas.restore()
     }
 
-    /** 快照可视化：蓝色半透明画面 + 灰虚线模板框（固定），外加可拖动的蓝色检测范围框 */
+    /** 快照可视化：双层对比虚线模板框 + 利落蓝色折角检测范围框 */
     private fun drawSnapshotPreview(c: Canvas, snap: Snapshot, w: Float, h: Float) {
         val l = snap.tx * w; val t = snap.ty * h
         val r = l + snap.tw * w; val b = t + snap.th * h
         val bmp = overlay.previewBitmap()
         if (bmp != null) c.drawBitmap(bmp, null, RectF(l, t, r, b), previewBmpPaint)
         c.drawRect(l, t, r, b, previewTint)
+        c.drawRect(l, t, r, b, dashedHalo)
         c.drawRect(l, t, r, b, dashedBorder)
         val cx = (l + r) / 2f
         val cy = (t + b) / 2f
         val arm = 7f * dp
+        c.drawLine(cx - arm, cy, cx + arm, cy, crossHalo)
+        c.drawLine(cx, cy - arm, cx, cy + arm, crossHalo)
         c.drawLine(cx - arm, cy, cx + arm, cy, centerCross)
         c.drawLine(cx, cy - arm, cx, cy + arm, centerCross)
         val roi = roiRectPx(snap, w, h) ?: return
         val out = 2.5f * dp
         val dr = RectF(roi.left - out, roi.top - out, roi.right + out, roi.bottom + out)
+        c.drawRect(dr, roiHalo)
         c.drawRect(dr, roiPaint)
         if (!snap.roiBound) {
-            for (pt in listOf(dr.left to dr.top, dr.right to dr.top, dr.left to dr.bottom, dr.right to dr.bottom)) {
-                c.drawCircle(pt.first, pt.second, 6f * dp, roiHandleFill)
-            }
+            art.drawCornerBrackets(c, dr.left, dr.top, dr.right, dr.bottom, 18f * dp, 0xFF60A5FA.toInt())
         }
     }
 
-    /** 相对锚点：橙色圈 + 瞄准镜十字刻线（偏移从快照模板中心算起） */
+    /** 相对锚点：带暗晕黄连线 + 高对比橙色瞄准镜（短名直接居中画在圈内） */
     private fun drawRelAnchors(c: Canvas, snap: Snapshot, w: Float, h: Float) {
         val cx = (snap.tx + snap.tw / 2f) * w
         val cy = (snap.ty + snap.th / 2f) * h
         for (rp in snap.rels) {
+            c.drawLine(cx + rp.dx, cy + rp.dy, cx, cy, linkHalo)
             c.drawLine(cx + rp.dx, cy + rp.dy, cx, cy, linkPaint)
         }
         for (rp in snap.rels) {
-            val x = cx + rp.dx
-            val y = cy + rp.dy
-            val sel = rp.id == selectedRelId
-            val rad = (if (sel) 12.5f else 10.5f) * dp
-            val a = rad * 0.35f
-            val b = rad * 1.35f
-            anchorHalo.strokeWidth = 4.2f * dp
-            c.drawCircle(x, y, rad, anchorHalo)
-            c.drawLine(x - b, y, x - a, y, anchorHalo)
-            c.drawLine(x + a, y, x + b, y, anchorHalo)
-            c.drawLine(x, y - b, x, y - a, anchorHalo)
-            c.drawLine(x, y + a, x, y + b, anchorHalo)
-            anchorStroke.strokeWidth = (if (sel) 2.2f else 1.8f) * dp
-            c.drawCircle(x, y, rad, anchorStroke)
-            c.drawLine(x - b, y, x - a, y, anchorStroke)
-            c.drawLine(x + a, y, x + b, y, anchorStroke)
-            c.drawLine(x, y - b, x, y - a, anchorStroke)
-            c.drawLine(x, y + a, x, y + b, anchorStroke)
-            c.drawCircle(x, y, 2.2f * dp, anchorDot)
             val nm = rp.name.takeIf { it.isNotBlank() } ?: rp.id
-            art.drawLabel(c, nm, x, (y + rad + 15f * dp).coerceAtMost(h - 8f * dp), 11.5f)
+            art.drawAnchorMarker(c, cx + rp.dx, cy + rp.dy, nm, rp.id == selectedRelId, h)
         }
     }
 

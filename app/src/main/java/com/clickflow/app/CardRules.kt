@@ -66,25 +66,81 @@ object CardRules {
     }
 
     /** 样板区拖出积木的初始默认值 */
-    fun defaultCard(type: String, flow: Flow): Card {
+    fun defaultCard(type: String, flow: Flow, ctx: android.content.Context): Card =
+        defaultCard(type, flow, AppPrefs.getDefaults(ctx))
+
+    /** 样板区拖出积木的初始默认值 */
+    fun defaultCard(type: String, flow: Flow, defs: AppPrefs.Defaults = AppPrefs.Defaults()): Card {
         val pts = PointRefs.allPoints(flow)
         return when (type) {
-            "delay" -> Card(type = "delay", ms = 500)
-            "tap" -> Card(type = "tap", ptA = pts.firstOrNull()?.ref ?: "", dur = 40)
+            "delay" -> Card(type = "delay", ms = defs.delayMs, jitter = defs.delayJitter)
+            "tap" -> Card(
+                type = "tap",
+                ptA = pts.firstOrNull()?.ref ?: "",
+                dur = defs.tapDur,
+                jitter = defs.tapJitter,
+                blocking = defs.tapBlocking
+            )
             "drag" -> Card(
                 type = "drag",
                 ptA = pts.getOrNull(0)?.ref ?: "",
                 ptB = pts.getOrNull(1)?.ref ?: pts.getOrNull(0)?.ref ?: "",
-                dur = 300
+                dur = defs.dragDur,
+                jitter = defs.dragJitter,
+                blocking = defs.dragBlocking
             )
+            "path" -> {
+                val initPts = mutableListOf<String>()
+                pts.getOrNull(0)?.ref?.let { initPts.add(it) }
+                val second = pts.getOrNull(1)?.ref ?: pts.getOrNull(0)?.ref
+                if (second != null) initPts.add(second)
+                Card(
+                    type = "path",
+                    ptPath = initPts,
+                    dur = defs.dragDur.coerceAtLeast(300)
+                )
+            }
+            "func" -> Card(type = "func")
             "if", "elif" -> Card(type = type, snapId = flow.snapshots.firstOrNull()?.id ?: "", notFound = false, thresholdOverride = 0f)
             "else" -> Card(type = "else")
             "delayUntil" -> Card(
                 type = "delayUntil",
                 snapId = flow.snapshots.firstOrNull()?.id ?: "",
-                notFound = false, thresholdOverride = 0f, maxTimeMs = 0, intervalMs = 200
+                notFound = false,
+                thresholdOverride = 0f,
+                maxTimeMs = defs.untilMaxMs,
+                intervalMs = defs.untilIntervalMs
             )
-            "while" -> Card(type = "while")
+            "while" -> Card(
+                type = "while",
+                maxRounds = defs.whileMaxRounds,
+                maxTimeMs = defs.whileMaxTimeMs,
+                intervalMs = defs.whileIntervalMs
+            )
+            "multiTap" -> Card(
+                type = "multiTap",
+                ptA = pts.firstOrNull()?.ref ?: "",
+                repeatCount = defs.multiTapCount,
+                intervalMs = defs.multiTapInterval,
+                dur = defs.tapDur,
+                jitter = defs.tapJitter,
+                blocking = defs.tapBlocking
+            )
+            "clickIf" -> {
+                val snap = flow.snapshots.firstOrNull { it.rels.isNotEmpty() } ?: flow.snapshots.firstOrNull()
+                val relA = snap?.rels?.firstOrNull()?.let { PointRefs.rel(snap.id, it.id) } ?: pts.firstOrNull()?.ref ?: ""
+                val relB = snap?.rels?.getOrNull(1)?.let { PointRefs.rel(snap.id, it.id) } ?: relA
+                Card(
+                    type = "clickIf",
+                    snapId = snap?.id ?: "",
+                    ptA = relA,
+                    ptB = relB,
+                    dragMode = false,
+                    dur = defs.tapDur,
+                    jitter = defs.tapJitter,
+                    blocking = defs.tapBlocking
+                )
+            }
             "break" -> Card(type = "break")
             "continue" -> Card(type = "continue")
             else -> Card(type = type)

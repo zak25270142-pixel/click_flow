@@ -16,35 +16,72 @@ import android.widget.TextView
  * 两边都只调用这里，避免再各造一套。
  */
 object BarUi {
-    const val BG = 0xE61B2533.toInt()
-    const val ACCENT = 0xFF2F6BFF.toInt()
+    const val BG = 0xD10F172A.toInt()
+    const val BG_STROKE = 0x59FFFFFF
+    const val ACCENT = 0xFF2563EB.toInt()
+    const val ACCENT_RUN = 0xFFEA580C.toInt()
+    const val DIVIDER = 0x2EFFFFFF
+    const val DANGER_TEXT = 0xFFFCA5A5.toInt()
     const val TEXT = Color.WHITE
-    const val GRIP_DOT = 0x80FFFFFF.toInt()
+    const val GRIP_DOT = 0xE6FFFFFF.toInt()
 
     fun px(ctx: Context, v: Number): Int =
         (v.toFloat() * ctx.resources.displayMetrics.density + 0.5f).toInt()
 
-    /** 胶囊底：深色半透明、大圆角 */
-    fun capsule(ctx: Context, radiusDp: Float = 19f): GradientDrawable = GradientDrawable().apply {
-        cornerRadius = px(ctx, radiusDp).toFloat()
+    fun barScale(ctx: Context): Float = AppPrefs.getBarScale(ctx)
+
+    fun barPx(ctx: Context, v: Number): Int =
+        (v.toFloat() * barScale(ctx) * ctx.resources.displayMetrics.density + 0.5f).toInt()
+
+    fun barSp(ctx: Context, v: Number): Float =
+        (v.toFloat() * barScale(ctx)).coerceIn(8.5f, 16f)
+
+    /** 胶囊底：半透明磨砂深底 + 细亮边，尽量减少遮挡同时保持清晰边界 */
+    fun capsule(ctx: Context, radiusDp: Float = 18f): GradientDrawable = GradientDrawable().apply {
+        cornerRadius = barPx(ctx, radiusDp).toFloat()
         setColor(BG)
+        setStroke(px(ctx, 1).coerceAtLeast(1), BG_STROKE)
     }
 
-    /** 文字项：白字、统一字号与内边距 */
+    /** 组间细分隔线：紧凑分组 */
+    fun divider(ctx: Context, widthDp: Int = 20): View = View(ctx).apply {
+        setBackgroundColor(DIVIDER)
+        layoutParams = LinearLayout.LayoutParams(barPx(ctx, widthDp), px(ctx, 1).coerceAtLeast(1)).apply {
+            topMargin = barPx(ctx, 1.5f)
+            bottomMargin = barPx(ctx, 1.5f)
+        }
+    }
+
+    private fun ripple(color: Int, content: android.graphics.drawable.Drawable?, radiusPx: Float): android.graphics.drawable.RippleDrawable {
+        val mask = GradientDrawable().apply {
+            cornerRadius = radiusPx
+            setColor(Color.WHITE)
+        }
+        return android.graphics.drawable.RippleDrawable(
+            android.content.res.ColorStateList.valueOf(color),
+            content,
+            mask
+        )
+    }
+
+    /** 文字项：紧凑低遮挡、清晰白字、按压涟漪 */
     fun textItem(
         ctx: Context,
         label: String,
-        hPadDp: Int = 8,
-        vPadDp: Int = 7,
+        hPadDp: Int = 6,
+        vPadDp: Int = 5,
         onTap: (() -> Unit)? = null
     ): TextView = TextView(ctx).apply {
         text = label
-        textSize = 12.5f
+        textSize = barSp(ctx, 11f)
         setTextColor(TEXT)
         gravity = Gravity.CENTER
         includeFontPadding = false
-        setPadding(px(ctx, hPadDp), px(ctx, vPadDp), px(ctx, hPadDp), px(ctx, vPadDp))
-        if (onTap != null) setOnClickListener { onTap() }
+        setPadding(barPx(ctx, hPadDp), barPx(ctx, vPadDp), barPx(ctx, hPadDp), barPx(ctx, vPadDp))
+        if (onTap != null) {
+            background = ripple(0x33FFFFFF, null, barPx(ctx, 10).toFloat())
+            setOnClickListener { onTap() }
+        }
     }
 
     /** 蓝色圆形主按钮（▶/⏸ 等） */
@@ -55,10 +92,12 @@ object BarUi {
             setTextColor(TEXT)
             gravity = Gravity.CENTER
             includeFontPadding = false
-            background = GradientDrawable().apply {
+            val shape = GradientDrawable().apply {
                 shape = GradientDrawable.OVAL
                 setColor(ACCENT)
+                setStroke(px(ctx, 1).coerceAtLeast(1), 0x44FFFFFF)
             }
+            background = if (onTap != null) ripple(0x44FFFFFF, shape, px(ctx, sizeDp).toFloat()) else shape
             if (onTap != null) setOnClickListener { onTap() }
             layoutParams = LinearLayout.LayoutParams(px(ctx, sizeDp), px(ctx, sizeDp))
         }
@@ -66,10 +105,11 @@ object BarUi {
     /** 蓝色胶囊主按钮（完成 等）；内边距与普通文字项一致，竖向工具条宽度不会被撑宽 */
     fun accentPill(ctx: Context, label: String, onTap: () -> Unit): TextView =
         textItem(ctx, label, hPadDp = 8, vPadDp = 7, onTap = onTap).apply {
-            background = GradientDrawable().apply {
+            val shape = GradientDrawable().apply {
                 cornerRadius = px(ctx, 12).toFloat()
                 setColor(ACCENT)
             }
+            background = ripple(0x44FFFFFF, shape, px(ctx, 12).toFloat())
         }
 
     /** 选中/激活态的小胶囊底（如「穿透开」） */
@@ -78,11 +118,11 @@ object BarUi {
         setColor(ACCENT)
     }
 
-    /** 六点拖动柄：3 列 × 2 行，整体横向更长 */
+    /** 紧凑六点拖动柄：3 列 × 2 行，尽量减小收起态遮挡 */
     class GripView(ctx: Context) : View(ctx) {
-        private val dp = resources.displayMetrics.density
-        private val wantW = px(ctx, 24)
-        private val wantH = px(ctx, 22)
+        private val dp = resources.displayMetrics.density * barScale(ctx)
+        private val wantW = barPx(ctx, 24)
+        private val wantH = barPx(ctx, 18)
         private val dot = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = GRIP_DOT
             style = Paint.Style.FILL
@@ -92,15 +132,15 @@ object BarUi {
             layoutParams = LinearLayout.LayoutParams(wantW, wantH)
         }
 
-        // 自定义 View 默认 onMeasure 会把 AT_MOST 撑满，必须固定成 24×22dp，否则悬浮条会被撑成整屏
+        // 自定义 View 默认 onMeasure 会把 AT_MOST 撑满，必须固定尺寸，否则悬浮条会被撑成整屏
         override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
             setMeasuredDimension(wantW, wantH)
         }
 
         override fun onDraw(canvas: Canvas) {
-            val r = 1.9f * dp
-            val stepX = 7.4f * dp
-            val stepY = 6.6f * dp
+            val r = 1.55f * dp
+            val stepX = 6.2f * dp
+            val stepY = 5.4f * dp
             val startX = width / 2f - stepX
             val startY = height / 2f - stepY / 2f
             for (row in 0..1) {
@@ -118,12 +158,17 @@ object BarUi {
      * 不用 "▶"/"⏸" 字符，避免字形自带边距导致视觉偏左/偏上。
      */
     class PlayPauseView(ctx: Context, sizeDp: Int = 30) : View(ctx) {
-        private val dp = resources.displayMetrics.density
-        private val sizePx = px(ctx, sizeDp)
+        private val dp = resources.displayMetrics.density * barScale(ctx)
+        private val sizePx = barPx(ctx, sizeDp)
         private var running = false
         private val circle = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = ACCENT
             style = Paint.Style.FILL
+        }
+        private val ring = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = 0x80FFFFFF.toInt()
+            style = Paint.Style.STROKE
+            strokeWidth = 1.2f * dp
         }
         private val glyph = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = TEXT
@@ -148,7 +193,10 @@ object BarUi {
         override fun onDraw(canvas: Canvas) {
             val cx = width / 2f
             val cy = height / 2f
-            canvas.drawCircle(cx, cy, width / 2f, circle)
+            val rad = width / 2f - 0.5f * dp
+            circle.color = if (running) ACCENT_RUN else ACCENT
+            canvas.drawCircle(cx, cy, rad, circle)
+            canvas.drawCircle(cx, cy, rad - 0.6f * dp, ring)
             if (!running) {
                 // 三角形顶点让几何重心落在圆心（左移 a、右尖 2a）
                 val a = 4.2f * dp
@@ -180,14 +228,14 @@ object BarUi {
      * 不用 "撤回"/"撤回撤回" 文字，工具条更窄也更符合通用习惯。
      */
     class ArrowView(ctx: Context, private val left: Boolean) : View(ctx) {
-        private val dp = resources.displayMetrics.density
-        private val wantW = px(ctx, 36)
-        private val wantH = px(ctx, 30)
+        private val dp = resources.displayMetrics.density * barScale(ctx)
+        private val wantW = barPx(ctx, 30)
+        private val wantH = barPx(ctx, 24)
         private var available = true
         private val stroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = TEXT
             style = Paint.Style.STROKE
-            strokeWidth = 2.0f * dp
+            strokeWidth = 1.8f * dp
             strokeCap = Paint.Cap.ROUND
             strokeJoin = Paint.Join.ROUND
         }
@@ -213,8 +261,8 @@ object BarUi {
         override fun onDraw(canvas: Canvas) {
             val cx = width / 2f
             val cy = height / 2f
-            val half = 5.6f * dp
-            val head = 4.4f * dp
+            val half = 4.8f * dp
+            val head = 3.8f * dp
             val dir = if (left) -1f else 1f
             path.reset()
             // 主干：从尾部到箭头尖端
