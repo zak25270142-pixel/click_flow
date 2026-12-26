@@ -357,13 +357,24 @@ class ClickFlowService : AccessibilityService() {
         if (eyeOpen && ownUiTokens.isEmpty() && !isEditing) attachPreview() else detachPreview()
     }
 
-    /** 运行时可视化：点击位置高亮 0.1s */
-    fun flashTap(x: Float, y: Float) {
+    fun isRunningFlow(): Boolean = running
+
+    fun loadFuncFlow(funcId: String): Flow? =
+        if (funcId.isBlank()) null else try { store.loadFunc(funcId) } catch (_: Throwable) { null }
+
+    /** 运行时可视化：点击位置高亮 0.16s（普通蓝点 / 相对瞄准点黄点） */
+    fun flashTap(x: Float, y: Float, isRel: Boolean = false) {
         val v = previewView ?: return
-        v.post { v.flashTap(x, y) }
+        v.post { v.flashTap(x, y, isRel) }
     }
 
-    /** 运行时可视化：识别命中画绿色虚线框 / 未命中在查找范围中心打 X，均 0.1s；同帧结果一起显示 */
+    /** 运行时可视化：拖动过程中沿真实时序轨迹移动的半透明绿点 */
+    fun flashDrag(points: List<Pair<Float, Float>>, segDurs: List<Long>) {
+        val v = previewView ?: return
+        v.post { v.flashDrag(points, segDurs) }
+    }
+
+    /** 运行时可视化：识别命中画绿色虚线框 / 未命中画红框红 X，并显示淡蓝检测范围框，均 0.16s；同帧结果一起显示 */
     fun flashLocate(found: Boolean, left: Int, top: Int, w: Int, h: Int, roi: Rect, frameSeq: Int) {
         val v = previewView ?: return
         v.post { v.flashLocate(found, left, top, w, h, roi, frameSeq) }
@@ -962,6 +973,7 @@ class ClickFlowService : AccessibilityService() {
         // 眼睛睁着时预览层随运行保留（标记像素由 maskedRects 从模板查找中剔除，不干扰识别）
         running = true
         setToggleIcon(true)
+        previewView?.postInvalidate()
         notifyState()
         synchronized(logs) { logs.clear() }
         logLine("▶ 开始运行：${flow.name}")
@@ -974,7 +986,10 @@ class ClickFlowService : AccessibilityService() {
                 if (runner !== r) return
                 running = run
                 setToggleIcon(run)
-                if (!run) uiHandler.post { applyPreview() }
+                if (!run) uiHandler.post {
+                    applyPreview()
+                    previewView?.postInvalidate()
+                }
                 notifyState()
             }
             override fun onActive(compId: String?) {}
@@ -1013,15 +1028,21 @@ class ClickFlowService : AccessibilityService() {
         }
     }
 
+    private enum class ProgrammingOrigin { NONE, BAR, EDIT }
+
     /** 从编辑层「流程」进入编程页时记下编辑工具条锚点，编程页关闭后据此回到编辑页而不是主页 */
     private var editReturnAnchor: Triple<Int, Int, Int>? = null
+    private var programmingOrigin: ProgrammingOrigin = ProgrammingOrigin.NONE
 
     fun openProgramming() {
+        if (programmingOrigin == ProgrammingOrigin.NONE) programmingOrigin = ProgrammingOrigin.BAR
         try {
             startActivity(
                 Intent(this, ProgrammingActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             )
         } catch (t: Throwable) {
+            programmingOrigin = ProgrammingOrigin.NONE
+            editReturnAnchor = null
             toast("打开编程页失败: ${t.message}")
             showBar()
         }
@@ -1029,25 +1050,32 @@ class ClickFlowService : AccessibilityService() {
 
     fun openProgrammingFromEdit(anchorX: Int, anchorY: Int, anchorCenterX: Int) {
         editReturnAnchor = Triple(anchorX, anchorY, anchorCenterX)
+        programmingOrigin = ProgrammingOrigin.EDIT
         openProgramming()
     }
 
-    /** 编程页关闭：来自编辑层则回到编辑页（保留编辑态），否则照旧显示主悬浮条 */
+    /** 编程页关闭：按进入来源精确返回（编辑层 → 回编辑层；主悬浮条 → 回悬浮条；存档页/其他页面 → 仅正常回退） */
     fun onProgrammingClosed() {
+        val origin = programmingOrigin
         val a = editReturnAnchor
+        programmingOrigin = ProgrammingOrigin.NONE
         editReturnAnchor = null
-        if (a != null) {
-            try {
-                if (edit?.isShowing != true) {
-                    if (edit == null) edit = EditOverlay(this, store)
-                    edit!!.show(a.first, a.second, a.third)
+        when (origin) {
+            ProgrammingOrigin.EDIT -> if (a != null) {
+                try {
+                    if (edit?.isShowing != true) {
+                        if (edit == null) edit = EditOverlay(this, store)
+                        edit!!.show(a.first, a.second, a.third)
+                    }
+                    return
+                } catch (t: Throwable) {
+                    toast("返回编辑页失败: ${t.message}")
                 }
-                return
-            } catch (t: Throwable) {
-                toast("返回编辑页失败: ${t.message}")
+                showBar()
             }
+            ProgrammingOrigin.BAR -> showBar()
+            ProgrammingOrigin.NONE -> Unit
         }
-        showBar()
     }
 
     data class TouchSample(val x: Float, val y: Float, val tMs: Long)
@@ -1533,9 +1561,55 @@ class ClickFlowService : AccessibilityService() {
     }
 
     /** 沿点列按每段独立时间间隔滑动（支持手动多段变速拖动与手指录轨回放）。 */
-    fun swipeTimedPath(points: List<Pair<Float, Float>>, segDurs: List<Long>): Boolean {
+    fun swipeTimedPath(points: List<Pair<Float, Float>>, segDurs: List<Long>): Boolean =
+        swipeTimedPathInternal(points, segDurs, onFinished = null)
+
+    /**
+     * 录轨完成后同步将简化后的真实时序轨迹派发给底层页面执行：
+     * 执行期间临时设置画布窗穿透（绿色轨迹预览保留），完成后恢复拦截并回调，
+     * 便于用户在保存前直观验证底层页面响应是否与保存轨迹一致。
+     */
+    fun dispatchRecordedPathSync(
+        points: List<Pair<Float, Float>>,
+        segDurs: List<Long>,
+        onComplete: (dispatched: Boolean) -> Unit
+    ) {
+        if (canvasView == null || points.size < 2) {
+            onComplete(false)
+            return
+        }
+        val token = ++injectToken
+        injectBlocked = true
+        applyCanvasTouch()
+        val restored = booleanArrayOf(false)
+        var wasDispatched = false
+        fun finish(dispatched: Boolean) {
+            if (restored[0]) return
+            restored[0] = true
+            if (token == injectToken) {
+                injectBlocked = false
+                applyCanvasTouch()
+            }
+            onComplete(dispatched)
+        }
+        val totalDur = segDurs.sumOf { it.coerceAtLeast(1L) }.coerceIn(50L, 60_000L)
+        uiHandler.postDelayed({ finish(wasDispatched) }, totalDur + 1200L)
+        wasDispatched = swipeTimedPathInternal(points, segDurs) { ok ->
+            uiHandler.post { finish(ok) }
+        }
+        if (!wasDispatched) finish(false)
+    }
+
+    private fun swipeTimedPathInternal(
+        points: List<Pair<Float, Float>>,
+        segDurs: List<Long>,
+        onFinished: ((Boolean) -> Unit)?
+    ): Boolean {
         val stages = buildTimedStrokeStages(points, segDurs)
-        if (stages.isEmpty()) return false
+        if (stages.isEmpty()) {
+            onFinished?.invoke(false)
+            return false
+        }
         fun stagePath(pts: List<Pair<Float, Float>>): Path {
             val path = Path()
             val p0 = pts[0]
@@ -1559,7 +1633,15 @@ class ClickFlowService : AccessibilityService() {
                     0L,
                     st.durationMs.coerceIn(1L, 60_000L)
                 )
-                return dispatchGesture(GestureDescription.Builder().addStroke(stroke).build(), null, null)
+                val cb = if (onFinished == null) null else object : GestureResultCallback() {
+                    override fun onCompleted(gestureDescription: GestureDescription?) {
+                        onFinished(true)
+                    }
+                    override fun onCancelled(gestureDescription: GestureDescription?) {
+                        onFinished(false)
+                    }
+                }
+                return dispatchGesture(GestureDescription.Builder().addStroke(stroke).build(), cb, null)
             }
             fun dispatchFrom(index: Int, prevStroke: GestureDescription.StrokeDescription?): Boolean {
                 val st = stages[index]
@@ -1571,23 +1653,34 @@ class ClickFlowService : AccessibilityService() {
                 } else {
                     prevStroke.continueStroke(path, 0L, dur, willContinue)
                 }
-                return dispatchGesture(
-                    GestureDescription.Builder().addStroke(stroke).build(),
-                    if (!willContinue) null else object : GestureResultCallback() {
-                        override fun onCompleted(gestureDescription: GestureDescription?) {
-                            uiHandler.post {
-                                try {
-                                    dispatchFrom(index + 1, stroke)
-                                } catch (_: Throwable) {
-                                }
+                val cb = if (!willContinue && onFinished == null) null else object : GestureResultCallback() {
+                    override fun onCompleted(gestureDescription: GestureDescription?) {
+                        if (!willContinue) {
+                            onFinished?.invoke(true)
+                            return
+                        }
+                        uiHandler.post {
+                            try {
+                                val nextOk = dispatchFrom(index + 1, stroke)
+                                if (!nextOk) onFinished?.invoke(false)
+                            } catch (_: Throwable) {
+                                onFinished?.invoke(false)
                             }
                         }
-                    },
+                    }
+                    override fun onCancelled(gestureDescription: GestureDescription?) {
+                        onFinished?.invoke(false)
+                    }
+                }
+                return dispatchGesture(
+                    GestureDescription.Builder().addStroke(stroke).build(),
+                    cb,
                     null
                 )
             }
             dispatchFrom(0, null)
         } catch (t: Throwable) {
+            onFinished?.invoke(false)
             false
         }
     }

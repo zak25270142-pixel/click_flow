@@ -126,7 +126,8 @@ class ProgrammingActivity : AppCompatActivity() {
 
     private var activeEditCard: Card? = null
     private var activeChainDropView: ScratchBranchChainLayout? = null
-    private var bottomDropZone: TextView? = null
+    private var lastPaletteTapType: String = ""
+    private var lastPaletteTapMs: Long = 0L
     private val dragScrollHandler = android.os.Handler(android.os.Looper.getMainLooper())
     private var autoScrollVel = 0
     private val autoScrollRunnable = object : Runnable {
@@ -146,16 +147,104 @@ class ProgrammingActivity : AppCompatActivity() {
     private var dragSrcList: MutableList<Card>? = null
     private var dragSrcIdx = -1
     private var dragCount = 1
+    private var dragSingleArm = false
     private var indicator: View? = null
     private var dropList: MutableList<Card>? = null
     private var dropIndex = -1
+
+    private var initialFlowJson: String = ""
+    private var completedExplicitly = false
+    private var discardingChanges = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         store = FlowStore(this)
         editingFuncId = intent.getStringExtra(EXTRA_FUNC_ID)?.takeIf { it.isNotBlank() }
         loadFlowFromStore()
+        initialFlowJson = snapshotFlowJson()
+        onBackPressedDispatcher.addCallback(this, object : androidx.activity.OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() {
+                handleBackNavigation()
+            }
+        })
         rebuild()
+    }
+
+    private fun snapshotFlowJson(): String = try {
+        flow.toJson().toString()
+    } catch (_: Throwable) {
+        ""
+    }
+
+    private fun isDirty(): Boolean {
+        if (initialFlowJson.isEmpty()) return false
+        return snapshotFlowJson() != initialFlowJson
+    }
+
+    private fun handleBackNavigation() {
+        if (!completedExplicitly && isDirty()) {
+            showUnsavedBackDialog()
+            return
+        }
+        completedExplicitly = true
+        save()
+        finish()
+    }
+
+    private fun showUnsavedBackDialog() {
+        val (dlg, card) = styledCardDialog("是否保存修改？", colPrimary)
+        card.addView(text("当前编程页有未点「完成」的修改，返回前要如何处理？", 13.5f, colSub).apply {
+            setPadding(0, dp(12f), 0, dp(6f))
+            setLineSpacing(dp(2f).toFloat(), 1.15f)
+        })
+        val foot = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.END
+            setPadding(0, dp(14f), 0, 0)
+        }
+        val discardInk = if (isDarkTheme) 0xFFFCA5A5.toInt() else 0xFFB91C1C.toInt()
+        val discardBg = if (isDarkTheme) 0xFF3B1A1D.toInt() else 0xFFFEF2F2.toInt()
+        val discardBorder = if (isDarkTheme) 0xFF7F1D1D.toInt() else 0xFFFECACA.toInt()
+        foot.addView(text("放弃修改", 12.5f, discardInk, true).apply {
+            gravity = Gravity.CENTER
+            setPadding(dp(11f), dp(9f), dp(11f), dp(9f))
+            background = roundedRipple(discardBg, 10f, 0x22EF4444, discardBorder, 1.2f)
+            setOnClickListener {
+                dlg.dismiss()
+                discardingChanges = true
+                completedExplicitly = true
+                if (initialFlowJson.isNotEmpty()) {
+                    try {
+                        flow = Flow.fromJson(org.json.JSONObject(initialFlowJson))
+                        save()
+                    } catch (_: Throwable) {}
+                }
+                finish()
+            }
+        })
+        foot.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
+        val cancelBg = if (isDarkTheme) colSurfaceMuted else colSurface
+        foot.addView(text("继续编辑", 12.5f, colText, true).apply {
+            gravity = Gravity.CENTER
+            setPadding(dp(11f), dp(9f), dp(11f), dp(9f))
+            background = roundedRipple(cancelBg, 10f, 0x1A0F172A, colOutlineStroke, 1.2f)
+            setOnClickListener { dlg.dismiss() }
+        })
+        foot.addView(text("保存退出", 12.5f, Color.WHITE, true).apply {
+            gravity = Gravity.CENTER
+            setPadding(dp(12f), dp(9f), dp(12f), dp(9f))
+            background = roundedRipple(colPrimary, 10f, 0x33FFFFFF, colPrimaryDark, 1.2f)
+            setOnClickListener {
+                dlg.dismiss()
+                completedExplicitly = true
+                save()
+                finish()
+            }
+        }, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply {
+            marginStart = dp(6f)
+        })
+        card.addView(foot)
+        dlg.show()
     }
 
     private fun loadFlowFromStore() {
@@ -180,6 +269,7 @@ class ProgrammingActivity : AppCompatActivity() {
             rebuild()
         } else if (loadGen != FlowStore.generation) {
             loadFlowFromStore()
+            initialFlowJson = snapshotFlowJson()
             rebuild()
         } else {
             rebuild()
@@ -194,7 +284,7 @@ class ProgrammingActivity : AppCompatActivity() {
     override fun onPause() {
         stopDragAutoScroll()
         activeEditCard = null
-        save()
+        if (!discardingChanges) save()
         ClickFlowService.instance?.onOwnUi(this, false)
         super.onPause()
     }
@@ -290,7 +380,7 @@ class ProgrammingActivity : AppCompatActivity() {
 
     // ---------------- 页面构建 ----------------
 
-    private fun rebuild() {
+    private fun rebuild(scrollToBottom: Boolean = false) {
         val oldScroll = scriptScroll?.scrollY ?: 0
         blockRefs.clear()
         listToPanel.clear()
@@ -300,7 +390,6 @@ class ProgrammingActivity : AppCompatActivity() {
         indicator = null
         dropList = null
         dropIndex = -1
-        bottomDropZone = null
         activeChainDropView = null
         clearDrag()
 
@@ -371,21 +460,17 @@ class ProgrammingActivity : AppCompatActivity() {
         }
         r.addView(paletteWrap, margins(bottom = 8))
 
-        // 脚本区（允许凸榫和凹槽平滑重叠咬合，底部留充足空白与专属末尾投放区）
+        // 脚本区（允许凸榫和凹槽平滑重叠咬合，底部留充足空白 padding 便于滚到底部并拖放追加）
         scriptList = LinearLayout(this).apply {
+            tag = "script_root_list"
             orientation = LinearLayout.VERTICAL
             minimumHeight = dp(280f)
             clipChildren = false
             clipToPadding = false
-            setPadding(dp(2f), dp(6f), dp(2f), dp(96f))
+            setPadding(dp(2f), dp(6f), dp(2f), dp(180f))
         }
         registerPanel(scriptList, flow.program)
         renderCards(flow.program, scriptList)
-        val tailDrop = buildBottomDropZone()
-        bottomDropZone = tailDrop
-        scriptList.addView(tailDrop, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
-            topMargin = dp(10f)
-        })
         val sv = ScrollView(this).apply {
             isFillViewport = true
             clipChildren = false
@@ -420,7 +505,11 @@ class ProgrammingActivity : AppCompatActivity() {
             minimumHeight = dp(50f)
             setTextColor(Color.WHITE)
             setBackgroundColor(colPrimary)
-            setOnClickListener { finish() }
+            setOnClickListener {
+                completedExplicitly = true
+                save()
+                finish()
+            }
         }
         bottomRow.addView(saveAsFuncBtn, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply {
             marginEnd = dp(8f)
@@ -430,64 +519,9 @@ class ProgrammingActivity : AppCompatActivity() {
 
         setContentView(r)
         refreshEditHighlight()
-        sv.post { sv.scrollY = oldScroll }
-    }
-
-    private fun buildBottomDropZone(): TextView {
-        val zone = text("末尾区域 · 拖到此处追加", 12f, colMuted, true).apply {
-            tag = "bottom_drop_zone"
-            gravity = Gravity.CENTER
-            minHeight = dp(58f)
-            setPadding(dp(14f), dp(14f), dp(14f), dp(14f))
-            val bg = if (isDarkTheme) 0x8016202E.toInt() else 0x80F8FAFC.toInt()
-            background = rounded(bg, 12f, colBorder, 1.2f, dashDp = 5f, gapDp = 4f)
-        }
-        zone.setOnDragListener { v, ev ->
-            val tv = v as TextView
-            when (ev.action) {
-                DragEvent.ACTION_DRAG_STARTED -> dragCard != null && ev.clipDescription?.label == DRAG_LABEL
-                DragEvent.ACTION_DRAG_ENTERED, DragEvent.ACTION_DRAG_LOCATION -> {
-                    updateDragAutoScroll(v, ev)
-                    if (dragCard != null) {
-                        setBottomDropHighlight(tv, true)
-                        showIndicator(flow.program, flow.program.size)
-                    }
-                    true
-                }
-                DragEvent.ACTION_DRAG_EXITED -> {
-                    setBottomDropHighlight(tv, false)
-                    true
-                }
-                DragEvent.ACTION_DROP -> {
-                    setBottomDropHighlight(tv, false)
-                    if (dragCard != null) {
-                        performDrop(flow.program, flow.program.size)
-                    }
-                    true
-                }
-                DragEvent.ACTION_DRAG_ENDED -> {
-                    setBottomDropHighlight(tv, false)
-                    clearDrag()
-                    true
-                }
-                else -> true
-            }
-        }
-        return zone
-    }
-
-    private fun setBottomDropHighlight(tv: TextView?, active: Boolean) {
-        if (tv == null) return
-        if (active) {
-            val fill = if (isDarkTheme) 0xFF0C2A3B.toInt() else 0xFFE0F2FE.toInt()
-            tv.background = rounded(fill, 12f, ScratchGeom.ACTIVE_GLOW_COLOR, 1.8f, dashDp = 5f, gapDp = 3f)
-            tv.setTextColor(if (isDarkTheme) 0xFF7DD3FC.toInt() else 0xFF0369A1.toInt())
-            tv.text = "松手追加到脚本末尾"
-        } else {
-            val fill = if (isDarkTheme) 0x8016202E.toInt() else 0x80F8FAFC.toInt()
-            tv.background = rounded(fill, 12f, colBorder, 1.2f, dashDp = 5f, gapDp = 4f)
-            tv.setTextColor(colMuted)
-            tv.text = "末尾区域 · 拖到此处追加"
+        sv.post {
+            if (scrollToBottom) sv.fullScroll(View.FOCUS_DOWN)
+            else sv.scrollY = oldScroll
         }
     }
 
@@ -526,6 +560,8 @@ class ProgrammingActivity : AppCompatActivity() {
         for (s in sampleList(currentTab)) {
             val th = blockTheme(s.type)
             val chip = LinearLayout(this).apply {
+                tag = "palette_chip_${s.type}"
+                contentDescription = "${s.label}，拖动插入或双击追加到末尾"
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
                 val topPad = dp(7f + 3f)
@@ -557,6 +593,8 @@ class ProgrammingActivity : AppCompatActivity() {
                         MotionEvent.ACTION_MOVE -> {
                             if (!dragging && Math.hypot((ev.rawX - startX).toDouble(), (ev.rawY - startY).toDouble()) > slopPx) {
                                 dragging = true
+                                lastPaletteTapType = ""
+                                lastPaletteTapMs = 0L
                                 v.isPressed = false
                                 v.animate().scaleX(1f).scaleY(1f).setDuration(70L).start()
                                 startPaletteDrag(v, s.type)
@@ -566,7 +604,18 @@ class ProgrammingActivity : AppCompatActivity() {
                         MotionEvent.ACTION_UP -> {
                             v.isPressed = false
                             v.animate().scaleX(1f).scaleY(1f).setDuration(90L).start()
-                            if (!dragging) quickAppendFromPalette(s.type)
+                            if (!dragging) {
+                                val now = android.os.SystemClock.uptimeMillis()
+                                val doubleTapTimeout = android.view.ViewConfiguration.getDoubleTapTimeout().toLong().coerceAtLeast(350L)
+                                if (lastPaletteTapType == s.type && now - lastPaletteTapMs in 0..doubleTapTimeout) {
+                                    lastPaletteTapType = ""
+                                    lastPaletteTapMs = 0L
+                                    quickAppendFromPalette(s.type)
+                                } else {
+                                    lastPaletteTapType = s.type
+                                    lastPaletteTapMs = now
+                                }
+                            }
                             true
                         }
                         MotionEvent.ACTION_CANCEL -> {
@@ -609,16 +658,9 @@ class ProgrammingActivity : AppCompatActivity() {
         return sc
     }
 
-    /** 点按样板积木即可快速追加；elif/else/else click if/else click 自动合并进最近的分支链 */
+    /** 双击样板积木即可快速追加到最外层脚本末尾；elif/else/else click if/else click 自动合并进末尾最近的分支链 */
     private fun quickAppendFromPalette(type: String) {
-        val baseList = if (
-            flow.program.size == 1 &&
-            flow.program[0].type == "while"
-        ) {
-            flow.program[0].body
-        } else {
-            flow.program
-        }
+        val baseList = flow.program
         if (isBranchTail(type)) {
             // 优先找列表末尾可挂载的分支链，自动合并成整体
             var insIdx = -1
@@ -640,7 +682,8 @@ class ProgrammingActivity : AppCompatActivity() {
                 val card = defaultCard(type, allowed)
                 if (insertOk(baseList, insIdx, card)) {
                     baseList.add(insIdx, card)
-                    save(); rebuild()
+                    save()
+                    rebuild(scrollToBottom = true)
                     return
                 }
             }
@@ -656,7 +699,7 @@ class ProgrammingActivity : AppCompatActivity() {
         }
         baseList.add(card)
         save()
-        rebuild()
+        rebuild(scrollToBottom = true)
     }
 
     private var startX = 0f
@@ -799,11 +842,9 @@ class ProgrammingActivity : AppCompatActivity() {
                 addView(buildBlockLabelRow(card, armTh), LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply {
                     marginEnd = dp(6f)
                 })
-                if (!isFirst && isBranchTail(card.type)) {
-                    addView(detachArmBtn(siblings, idx, end), LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply {
-                        marginEnd = dp(5f)
-                    })
-                }
+                addView(detachArmBtn(siblings, idx, start, end, this), LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply {
+                    marginEnd = dp(5f)
+                })
                 addView(deleteArmBtn(siblings, idx, start, end))
             }
             header.setOnLongClickListener {
@@ -830,41 +871,162 @@ class ProgrammingActivity : AppCompatActivity() {
         })
     }
 
-    /** 合并分支链中 tail 分支层的「拆出」按钮：拆出后变为游离虚线积木，可拖到任意分支链中间合并 */
-    private fun detachArmBtn(siblings: MutableList<Card>, idx: Int, chainEnd: Int): ScratchActionIconView =
-        blockActionIcon(ScratchActionIconView.Kind.DETACH, "拆出该分支") {
+    /** 合并分支链每一层的「拆出」按钮：按住直接拖出该单层分支（落点不在分支内自动退化为独立 if / click if / 点击）；轻点则直接弹出到链后 */
+    private fun detachArmBtn(
+        siblings: MutableList<Card>,
+        idx: Int,
+        start: Int,
+        chainEnd: Int,
+        dragShadowHost: View
+    ): ScratchActionIconView {
+        val touchSlop = android.view.ViewConfiguration.get(this).scaledTouchSlop
+        var downX = 0f
+        var downY = 0f
+        var startedDrag = false
+        return blockActionIcon(ScratchActionIconView.Kind.DETACH, "拆出或拖出该分支") {
             if (idx !in siblings.indices) return@blockActionIcon
             val arm = siblings.removeAt(idx)
-            arm.detached = true
+            // 若移除了顶部头，自动将下一层已接入分支升格为新头
+            if (idx == start && idx < siblings.size && CardRules.isAttachedBranchTail(siblings[idx])) {
+                siblings[idx].type = CardRules.promoteToStandalone(siblings[idx].type)
+                siblings[idx].detached = false
+            }
+            promoteDetachedCard(arm)
             val dest = (chainEnd - 1).coerceIn(0, siblings.size)
             siblings.add(dest, arm)
             Flow.sanitizeReferences(flow)
             save()
             rebuild()
-            toast("已拆出，可拖入任意分支链中间合并")
+            toast("已拆出为「${blockTheme(arm.type).tag}」（也可按住直接拖出）")
         }.apply {
             tag = "detach_arm_btn"
+            setOnTouchListener { v, ev ->
+                when (ev.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> {
+                        downX = ev.x
+                        downY = ev.y
+                        startedDrag = false
+                    }
+                    MotionEvent.ACTION_MOVE -> {
+                        if (!startedDrag && idx in siblings.indices) {
+                            val dx = ev.x - downX
+                            val dy = ev.y - downY
+                            if (dx * dx + dy * dy > touchSlop * touchSlop) {
+                                startedDrag = true
+                                parent?.requestDisallowInterceptTouchEvent(true)
+                                startArmDetachDrag(dragShadowHost, siblings, idx, siblings[idx])
+                                return@setOnTouchListener true
+                            }
+                        }
+                    }
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                        parent?.requestDisallowInterceptTouchEvent(false)
+                        if (startedDrag) {
+                            startedDrag = false
+                            return@setOnTouchListener true
+                        }
+                    }
+                }
+                false
+            }
+        }
+    }
+
+    /** 把拆出的分支尾卡片转为可独立执行的积木 */
+    private fun promoteDetachedCard(card: Card) {
+        if (card.type == "elseClick" && card.dragMode) {
+            card.type = "drag"
+            val pts = listOf(card.ptA, card.ptB).filter { it.isNotBlank() }
+            card.ptPath = ArrayList(pts)
+            card.segDurs = if (pts.size >= 2) mutableListOf(card.dur.coerceAtLeast(1)) else mutableListOf()
+            card.syncDragSummary()
+        } else {
+            card.type = CardRules.promoteToStandalone(card.type)
+        }
+        card.detached = false
+    }
+
+    /** 合并分支链顶部右侧的「拼接」按钮：当 if / clickIf 上方紧挨着 if / elif / clickIf / elseClickIf 时显示 */
+    private fun joinPrevBtn(siblings: MutableList<Card>, idx: Int): ScratchActionIconView =
+        blockActionIcon(ScratchActionIconView.Kind.JOIN, "拼接到上方分支") {
+            if (!CardRules.joinWithPreviousBranch(siblings, idx)) return@blockActionIcon
+            val upgraded = siblings[idx].type
+            Flow.sanitizeReferences(flow)
+            save()
+            rebuild()
+            toast("已拼接为 ${blockTheme(upgraded).tag}")
+        }.apply {
+            tag = "join_branch_btn"
         }
 
-    /** 合并分支链的关闭按钮：删中间/末尾分支层直接删该层；删起始头则确认后删掉整条链 */
+    /** 合并分支链的关闭按钮：删中间/末尾直接删该层；删顶部头可选「仅删顶部（下一层自动升为 if）」或「删除整个组件」 */
     private fun deleteArmBtn(siblings: MutableList<Card>, idx: Int, start: Int, end: Int): ScratchActionIconView =
         blockActionIcon(ScratchActionIconView.Kind.CLOSE, "删除") {
             if (idx !in siblings.indices) return@blockActionIcon
             if (idx == start && end - start > 1) {
                 val armCount = end - start
-                confirmDialog(
-                    title = "删除整条分支链",
-                    message = "将一并移除该组共 $armCount 层分支及其内部积木。",
-                    accentColor = COL_BRANCH,
-                    confirmText = "删除整个",
-                    danger = true
-                ) {
-                    for (k in end - 1 downTo start) {
-                        if (k in siblings.indices) siblings.removeAt(k)
+                val leadTag = blockTheme(siblings[start].type).tag
+                val nextCard = siblings.getOrNull(start + 1)
+                val nextTag = nextCard?.let { blockTheme(it.type).tag } ?: "下一层"
+                val promotedTag = nextCard?.let {
+                    if (it.type == "elseClick" && it.dragMode) "拖动"
+                    else blockTheme(CardRules.promoteToStandalone(it.type)).tag
+                } ?: "if"
+
+                val (dlg, card) = styledCardDialog("删除顶部 $leadTag", COL_BRANCH)
+                card.addView(text("当前分支组共 $armCount 层，请选择删除方式：", 13f, colSub).apply {
+                    setPadding(dp(2f), dp(10f), dp(2f), dp(10f))
+                })
+                val topRipple = if (isDarkTheme) 0x26F59E0B else 0x1FD97706
+                val topBg = if (isDarkTheme) 0xFF451A03.toInt() else 0xFFFFFBEB.toInt()
+                val topStroke = if (isDarkTheme) 0xFFD97706.toInt() else 0xFFFCD34D.toInt()
+                val topFg = if (isDarkTheme) 0xFFFCD34D.toInt() else 0xFFB45309.toInt()
+                card.addView(text("仅删除顶部 $leadTag（$nextTag → $promotedTag）", 13.5f, topFg, true).apply {
+                    gravity = Gravity.CENTER
+                    minHeight = dp(44f)
+                    setPadding(dp(12f), dp(10f), dp(12f), dp(10f))
+                    background = roundedRipple(topBg, 10f, topRipple, topStroke, 1.2f)
+                    setOnClickListener {
+                        dlg.dismiss()
+                        if (start in siblings.indices) {
+                            val nextRef = siblings.getOrNull(start + 1)
+                            siblings.removeAt(start)
+                            if (nextRef != null && start < siblings.size && siblings[start] === nextRef && CardRules.isAttachedBranchTail(nextRef)) {
+                                promoteDetachedCard(nextRef)
+                            }
+                            Flow.sanitizeReferences(flow)
+                            save(); rebuild()
+                            toast("已删除顶部 $leadTag，$nextTag 已升为 $promotedTag")
+                        }
                     }
-                    Flow.sanitizeReferences(flow)
-                    save(); rebuild()
-                }
+                }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+
+                val delRipple = if (isDarkTheme) 0x26EF4444 else 0x1FDC2626
+                val delBg = if (isDarkTheme) 0xFF450A0A.toInt() else 0xFFFEF2F2.toInt()
+                val delStroke = if (isDarkTheme) 0xFFDC2626.toInt() else 0xFFFCA5A5.toInt()
+                val delFg = if (isDarkTheme) 0xFFFCA5A5.toInt() else 0xFFB91C1C.toInt()
+                card.addView(text("删除整个组件（共 $armCount 层）", 13.5f, delFg, true).apply {
+                    gravity = Gravity.CENTER
+                    minHeight = dp(44f)
+                    setPadding(dp(12f), dp(10f), dp(12f), dp(10f))
+                    background = roundedRipple(delBg, 10f, delRipple, delStroke, 1.2f)
+                    setOnClickListener {
+                        dlg.dismiss()
+                        for (k in end - 1 downTo start) {
+                            if (k in siblings.indices) siblings.removeAt(k)
+                        }
+                        Flow.sanitizeReferences(flow)
+                        save(); rebuild()
+                    }
+                }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(8f) })
+
+                card.addView(text("取消", 13f, colSub, true).apply {
+                    gravity = Gravity.CENTER
+                    minHeight = dp(40f)
+                    setPadding(dp(12f), dp(8f), dp(12f), dp(8f))
+                    setOnClickListener { dlg.dismiss() }
+                }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(6f) })
+                dlg.show()
             } else {
                 siblings.removeAt(idx)
                 Flow.sanitizeReferences(flow)
@@ -1189,6 +1351,11 @@ class ProgrammingActivity : AppCompatActivity() {
             addView(buildBlockLabelRow(card, th), LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply {
                 marginEnd = dp(6f)
             })
+            if (CardRules.canJoinPreviousBranch(siblings, idx)) {
+                addView(joinPrevBtn(siblings, idx), LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply {
+                    marginEnd = dp(5f)
+                })
+            }
             addView(deleteBtn(siblings, idx))
         }
         cardViews[card] = block to -1
@@ -1239,6 +1406,11 @@ class ProgrammingActivity : AppCompatActivity() {
             addView(buildBlockLabelRow(card, th), LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply {
                 marginEnd = dp(6f)
             })
+            if (CardRules.canJoinPreviousBranch(siblings, idx)) {
+                addView(joinPrevBtn(siblings, idx), LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply {
+                    marginEnd = dp(5f)
+                })
+            }
             addView(deleteBtn(siblings, idx))
         }
         header.setOnLongClickListener {
@@ -1494,8 +1666,8 @@ class ProgrammingActivity : AppCompatActivity() {
                     if (dc == null) {
                         removeIndicator()
                         (target as? ScratchInteractiveBlock)?.setDropHighlight(false)
-                    } else if (isBranchTail(dc.type) && isBranchStarter(leadCard.type)) {
-                        // 允许把 else / elif / elseClickIf / elseClick 拖到单独的 if/clickIf 下方合并
+                    } else if ((isBranchTail(dc.type) || (dragSingleArm && isBranchHead(dc.type))) && isBranchStarter(leadCard.type)) {
+                        // 允许把 else / elif / elseClickIf / elseClick（或拆出的单个 if / clickIf）拖到单独的 if/clickIf 下方合并
                         val before = ev.y < target.height / 2f
                         (target as? ScratchInteractiveBlock)?.setDropHighlight(!before)
                         showIndicator(siblings, if (before) startIdx else startIdx + count)
@@ -1552,7 +1724,7 @@ class ProgrammingActivity : AppCompatActivity() {
                     if (dc == null) {
                         removeIndicator()
                         clearChainDropIndicator()
-                    } else if (isBranchTail(dc.type)) {
+                    } else if (isBranchTail(dc.type) || (dragSingleArm && isBranchHead(dc.type))) {
                         val offset = cv.intraArmInsertOffset(ev.y).coerceIn(0, cv.arms.size)
                         if (offset == 0) {
                             clearChainDropIndicator()
@@ -1579,7 +1751,7 @@ class ProgrammingActivity : AppCompatActivity() {
                     val dc = dragCard
                     clearChainDropIndicator()
                     if (dc != null) {
-                        if (isBranchTail(dc.type)) {
+                        if (isBranchTail(dc.type) || (dragSingleArm && isBranchHead(dc.type))) {
                             val offset = cv.intraArmInsertOffset(ev.y).coerceIn(0, cv.arms.size)
                             performDrop(siblings, startIdx + offset)
                         } else {
@@ -1664,7 +1836,7 @@ class ProgrammingActivity : AppCompatActivity() {
         var lastEnd = 0
         for (i in 0 until panel.childCount) {
             val ch = panel.getChildAt(i)
-            if (ch === indicator || ch === bottomDropZone || ch.tag == "empty_hint" || ch.tag == "bottom_drop_zone") continue
+            if (ch === indicator || ch.tag == "empty_hint") continue
             val start = viewStartIdx[ch] ?: lastEnd
             val end = if (start in list.indices && isBranchStarter(list[start].type)) branchChainEnd(list, start) else start + 1
             if (y < ch.top + ch.height / 2f) return start
@@ -1675,6 +1847,7 @@ class ProgrammingActivity : AppCompatActivity() {
 
     private fun startBlockDrag(v: View, srcList: MutableList<Card>, srcIdx: Int, count: Int, leadCard: Card) {
         dragNew = false
+        dragSingleArm = false
         dragCard = leadCard
         dragView = v
         dragSrcList = srcList
@@ -1687,6 +1860,25 @@ class ProgrammingActivity : AppCompatActivity() {
         } catch (t: Throwable) {
             clearDrag()
             toast("开始拖动失败: ${t.message}")
+        }
+    }
+
+    /** 从合并分支链中通过「拆出」按钮直接拖出单层分支（落点不在分支内自动退化为独立积木） */
+    private fun startArmDetachDrag(shadowHost: View, srcList: MutableList<Card>, srcIdx: Int, armCard: Card) {
+        dragNew = false
+        dragSingleArm = true
+        dragCard = armCard
+        dragView = shadowHost
+        dragSrcList = srcList
+        dragSrcIdx = srcIdx
+        dragCount = 1
+        shadowHost.alpha = 0.35f
+        val data = ClipData.newPlainText(DRAG_LABEL, "detach:${armCard.type}")
+        try {
+            shadowHost.startDragAndDrop(data, View.DragShadowBuilder(shadowHost), null, 0)
+        } catch (t: Throwable) {
+            clearDrag()
+            toast("开始拖出失败: ${t.message}")
         }
     }
 
@@ -1728,12 +1920,8 @@ class ProgrammingActivity : AppCompatActivity() {
                 topMargin = dp(1f); bottomMargin = dp(2f)
             }
         }
-        // 把逻辑 list 索引映射到合并视图的 child index（末尾位置停在 bottomDropZone 上方）
+        // 把逻辑 list 索引映射到合并视图的 child index
         var childPos = panel.childCount
-        if (panel === scriptList && bottomDropZone != null) {
-            val zIdx = panel.indexOfChild(bottomDropZone)
-            if (zIdx >= 0) childPos = zIdx
-        }
         for (i in 0 until panel.childCount) {
             val ch = panel.getChildAt(i)
             val s = viewStartIdx[ch] ?: continue
@@ -1759,7 +1947,6 @@ class ProgrammingActivity : AppCompatActivity() {
         stopDragAutoScroll()
         removeIndicator()
         clearChainDropIndicator()
-        setBottomDropHighlight(bottomDropZone, false)
         dragView?.alpha = 1f
         dragView = null
         dragCard = null
@@ -1767,11 +1954,13 @@ class ProgrammingActivity : AppCompatActivity() {
         dragSrcList = null
         dragSrcIdx = -1
         dragCount = 1
+        dragSingleArm = false
     }
 
     private fun performDrop(targetList: MutableList<Card>, index: Int) {
         val dc = dragCard ?: run { clearDrag(); return }
         val isNew = dragNew
+        val isSingleArm = dragSingleArm
         val count = if (isNew) 1 else dragCount.coerceAtLeast(1)
         removeIndicator()
         clearChainDropIndicator()
@@ -1780,7 +1969,7 @@ class ProgrammingActivity : AppCompatActivity() {
         val srcIdx = dragSrcIdx
         if (!isNew) {
             if (srcList == null || srcIdx < 0 || srcIdx + count > srcList.size) { clearDrag(); return }
-            if (!CardRules.chainRemovalOk(srcList, srcIdx, count)) {
+            if (!isSingleArm && !CardRules.chainRemovalOk(srcList, srcIdx, count)) {
                 toast("后面的分支（elif / else / else click）依赖这个积木，先处理后面的分支")
                 clearDrag(); return
             }
@@ -1792,10 +1981,17 @@ class ProgrammingActivity : AppCompatActivity() {
             if (srcIdx + count <= ins) ins -= count
         }
 
-        // 用模拟列表校验首块插入是否合法
+        // 用模拟列表校验首块插入是否合法（单层拆出拖放时，模拟原链头部被移走后第二层升格）
         val sim = ArrayList<Card>(targetList.size + count)
         if (!isNew && srcList === targetList) {
             for (i in targetList.indices) if (i !in srcIdx until (srcIdx + count)) sim.add(targetList[i])
+            if (isSingleArm && srcIdx < sim.size && srcIdx + 1 < targetList.size && CardRules.isAttachedBranchTail(targetList[srcIdx + 1])) {
+                val prevSim = sim.getOrNull(srcIdx - 1)
+                if (prevSim == null || !isBranchHead(prevSim.type) || prevSim.detached) {
+                    val copyNext = sim[srcIdx].copy(type = CardRules.promoteToStandalone(sim[srcIdx].type), detached = false)
+                    sim[srcIdx] = copyNext
+                }
+            }
         } else {
             sim.addAll(targetList)
         }
@@ -1812,24 +2008,63 @@ class ProgrammingActivity : AppCompatActivity() {
             toast("不能把积木拖进它自己的内部")
             clearDrag(); return
         }
-        // 若把 else / elif / elseClickIf / elseClick 拖进分支链中间，自动归一化插入槽位
-        val (finalIns, adjustedToChainEnd) = CardRules.normalizeBranchDropIndex(sim, ins, lead)
-        val targetChainStart = if (isBranchTail(lead.type)) CardRules.findChainStartForDrop(sim, finalIns) else -1
-        var rejoinChain = false
-        if (targetChainStart >= 0 && isBranchTail(lead.type)) {
-            val chainEndIdx = CardRules.chainEnd(sim, targetChainStart)
-            val hasExistingEnd = chainEndIdx > targetChainStart + 1 &&
-                isBranchEnd(sim[chainEndIdx - 1].type) &&
-                !sim[chainEndIdx - 1].detached
-            if (isBranchEnd(lead.type) && hasExistingEnd) {
-                toast("该分支链末尾已有 else / else click，无法重复并入")
-                clearDrag(); return
-            }
-            rejoinChain = true
-        }
+
+        val origType = lead.type
         val wasDetached = lead.detached
-        if (rejoinChain) lead.detached = false
+        var autoPromoted = false
+        var rejoinChain = false
+        var finalIns = ins
+        var adjustedToChainEnd = false
+
+        if (isSingleArm) {
+            // 单层分支拆出拖放：
+            //  - 落点在分支链内：并入该链（if → elif / clickIf → elseClickIf）
+            //  - 落点在分支链外：自动退化为独立积木（elif / else → if，elseClickIf → clickIf，elseClick → tap/drag）
+            val probeChain = CardRules.findChainStartForDrop(sim, ins)
+            if (probeChain >= 0) {
+                if (isBranchStarter(lead.type)) {
+                    lead.type = CardRules.upgradeToBranchTail(lead.type)
+                }
+                val (normIns, adj) = CardRules.normalizeBranchDropIndex(sim, ins, lead)
+                finalIns = normIns
+                adjustedToChainEnd = adj
+                val chainEndIdx = CardRules.chainEnd(sim, probeChain)
+                val hasExistingEnd = chainEndIdx > probeChain + 1 &&
+                    isBranchEnd(sim[chainEndIdx - 1].type) &&
+                    !sim[chainEndIdx - 1].detached
+                if (isBranchEnd(lead.type) && hasExistingEnd) {
+                    lead.type = origType
+                    toast("该分支链末尾已有 else / else click，无法重复并入")
+                    clearDrag(); return
+                }
+                lead.detached = false
+                rejoinChain = true
+            } else {
+                promoteDetachedCard(lead)
+                autoPromoted = lead.type != origType || wasDetached
+            }
+        } else {
+            // 普通拖放：若把 else / elif / elseClickIf / elseClick 拖进分支链中间，自动归一化插入槽位
+            val (normIns, adj) = CardRules.normalizeBranchDropIndex(sim, ins, lead)
+            finalIns = normIns
+            adjustedToChainEnd = adj
+            val targetChainStart = if (isBranchTail(lead.type)) CardRules.findChainStartForDrop(sim, finalIns) else -1
+            if (targetChainStart >= 0 && isBranchTail(lead.type)) {
+                val chainEndIdx = CardRules.chainEnd(sim, targetChainStart)
+                val hasExistingEnd = chainEndIdx > targetChainStart + 1 &&
+                    isBranchEnd(sim[chainEndIdx - 1].type) &&
+                    !sim[chainEndIdx - 1].detached
+                if (isBranchEnd(lead.type) && hasExistingEnd) {
+                    toast("该分支链末尾已有 else / else click，无法重复并入")
+                    clearDrag(); return
+                }
+                rejoinChain = true
+            }
+            if (rejoinChain) lead.detached = false
+        }
+
         if (!insertOk(sim, finalIns, lead)) {
+            lead.type = origType
             lead.detached = wasDetached
             val msg = when (lead.type) {
                 "elif", "elseClickIf" -> "${blockTheme(lead.type).tag} 只能接在 if / click if / elif / else click if 下方"
@@ -1839,21 +2074,29 @@ class ProgrammingActivity : AppCompatActivity() {
             toast(msg)
             clearDrag(); return
         }
-        if (!isNew && srcList === targetList && srcIdx == finalIns && lead.detached == wasDetached) {
+        if (!isNew && srcList === targetList && srcIdx == finalIns && lead.detached == wasDetached && lead.type == origType) {
             clearDrag(); return
         }
 
         if (!isNew) {
+            val nextAfterSrc = if (isSingleArm && srcIdx + 1 < srcList!!.size) srcList[srcIdx + 1] else null
             for (k in (srcIdx + count - 1) downTo srcIdx) srcList!!.removeAt(k)
+            // 若单层拆出的是原分支头，自动把紧跟的第二个已接入分支升格为新头
+            if (isSingleArm && nextAfterSrc != null && srcIdx < srcList!!.size && srcList[srcIdx] === nextAfterSrc && CardRules.isAttachedBranchTail(nextAfterSrc)) {
+                val prevSrc = srcList.getOrNull(srcIdx - 1)
+                if (prevSrc == null || !isBranchHead(prevSrc.type) || prevSrc.detached) {
+                    promoteDetachedCard(nextAfterSrc)
+                }
+            }
         }
         targetList.addAll(finalIns.coerceIn(0, targetList.size), movingCards)
         clearDrag()
         save()
         rebuild()
-        if (rejoinChain && wasDetached) {
-            toast("已并入分支链")
-        } else if (adjustedToChainEnd && isBranchEnd(lead.type)) {
-            toast("已自动并入分支链末尾")
+        when {
+            autoPromoted -> toast("已拆出为独立「${blockTheme(lead.type).tag}」")
+            rejoinChain && (wasDetached || isSingleArm) -> toast("已并入分支链")
+            adjustedToChainEnd && isBranchEnd(lead.type) -> toast("已自动并入分支链末尾")
         }
     }
 
@@ -1899,6 +2142,10 @@ class ProgrammingActivity : AppCompatActivity() {
             LinearLayout.LayoutParams(MATCH_PARENT, dp(1f).coerceAtLeast(1)))
         dlg = MaterialAlertDialogBuilder(this).setView(card).create()
         dlg.window?.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(Color.TRANSPARENT))
+        dlg.setOnShowListener {
+            val targetW = Math.min((resources.displayMetrics.widthPixels * 0.86f).toInt(), dp(400f))
+            dlg.window?.setLayout(targetW, WRAP_CONTENT)
+        }
         return dlg to card
     }
 
@@ -2558,7 +2805,38 @@ class ProgrammingActivity : AppCompatActivity() {
         var selA = card.ptA
         var selB = card.ptB
         val defs = AppPrefs.getDefaults(this)
-        val titlePrefix = if (card.type == "elseClickIf") "else click if" else "click if"
+        var selType = if (card.type == "elseClickIf") "elseClickIf" else "clickIf"
+
+        // 顶部切换：click if ↔ else click if
+        val typeTray = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            background = rounded(colPanel, 10f, colBorder, 1f)
+            setPadding(dp(4f), dp(4f), dp(4f), dp(4f))
+        }
+        val typeA = text("click if（独立）", 12.5f, colSub, true).apply {
+            gravity = Gravity.CENTER
+            minHeight = dp(38f)
+            setPadding(0, dp(6f), 0, dp(6f))
+        }
+        val typeB = text("else click if（接分支）", 12.5f, colSub, true).apply {
+            gravity = Gravity.CENTER
+            minHeight = dp(38f)
+            setPadding(0, dp(6f), 0, dp(6f))
+        }
+        fun refreshTypeTray() {
+            val isElse = selType == "elseClickIf"
+            typeA.setTextColor(if (!isElse) Color.WHITE else colSub)
+            typeA.background = if (!isElse) rounded(COL_BRANCH, 8f) else rounded(Color.TRANSPARENT, 8f)
+            typeB.setTextColor(if (isElse) Color.WHITE else colSub)
+            typeB.background = if (isElse) rounded(COL_BRANCH, 8f) else rounded(Color.TRANSPARENT, 8f)
+        }
+        typeA.setOnClickListener { selType = "clickIf"; refreshTypeTray() }
+        typeB.setOnClickListener { selType = "elseClickIf"; refreshTypeTray() }
+        typeTray.addView(typeA, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+        typeTray.addView(typeB, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginStart = dp(4f) })
+        box.addView(typeTray, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = dp(6f) })
+        refreshTypeTray()
+        val titlePrefix = if (selType == "elseClickIf") "else click if" else "click if"
 
         val modeTray = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -2699,6 +2977,9 @@ class ProgrammingActivity : AppCompatActivity() {
                 else -> true
             }
         }) {
+            val changedType = card.type != selType
+            card.type = selType
+            if (changedType) applySwitchedBranchAttachState(card)
             card.snapId = selSnap
             card.dragMode = isDrag
             card.ptA = selA
@@ -2711,6 +2992,22 @@ class ProgrammingActivity : AppCompatActivity() {
         }
     }
 
+    /** 编辑器中切换 if↔elif / clickIf↔elseClickIf / click↔elseClick 后，自动判断是否可无缝并入上方分支链 */
+    private fun applySwitchedBranchAttachState(card: Card) {
+        val ref = blockRefs[card] ?: return
+        val list = ref.list
+        val idx = list.indexOfFirst { it === card }
+        if (idx < 0) return
+        if (CardRules.isBranchTail(card.type)) {
+            val prev = list.getOrNull(idx - 1)
+            val canAttach = prev != null && !prev.detached && CardRules.isBranchHead(prev.type)
+            card.detached = !canAttach
+            if (!canAttach) toast("已切换为 ${blockTheme(card.type).tag}（上方无分支头，已暂设为游离态，可拖入分支链合并）")
+        } else {
+            card.detached = false
+        }
+    }
+
     private fun editElseClick(card: Card) {
         val allowed = CardRules.availableDetectedSnapIds(flow, card)
         val box = formBox()
@@ -2718,6 +3015,37 @@ class ProgrammingActivity : AppCompatActivity() {
         var selA = card.ptA
         var selB = card.ptB
         val defs = AppPrefs.getDefaults(this)
+        var selType = "elseClick"
+
+        // 顶部切换：else click ↔ click（独立）
+        val typeTray = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            background = rounded(colPanel, 10f, colBorder, 1f)
+            setPadding(dp(4f), dp(4f), dp(4f), dp(4f))
+        }
+        val typeA = text("else click（接分支）", 12.5f, colSub, true).apply {
+            gravity = Gravity.CENTER
+            minHeight = dp(38f)
+            setPadding(0, dp(6f), 0, dp(6f))
+        }
+        val typeB = text("click（独立）", 12.5f, colSub, true).apply {
+            gravity = Gravity.CENTER
+            minHeight = dp(38f)
+            setPadding(0, dp(6f), 0, dp(6f))
+        }
+        fun refreshTypeTray() {
+            val isElse = selType == "elseClick"
+            typeA.setTextColor(if (isElse) Color.WHITE else colSub)
+            typeA.background = if (isElse) rounded(COL_BRANCH, 8f) else rounded(Color.TRANSPARENT, 8f)
+            typeB.setTextColor(if (!isElse) Color.WHITE else colSub)
+            typeB.background = if (!isElse) rounded(COL_TAP, 8f) else rounded(Color.TRANSPARENT, 8f)
+        }
+        typeA.setOnClickListener { selType = "elseClick"; refreshTypeTray() }
+        typeB.setOnClickListener { selType = "tap"; refreshTypeTray() }
+        typeTray.addView(typeA, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+        typeTray.addView(typeB, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginStart = dp(4f) })
+        box.addView(typeTray, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = dp(6f) })
+        refreshTypeTray()
 
         val modeTray = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -2828,6 +3156,20 @@ class ProgrammingActivity : AppCompatActivity() {
             card.dur = (durEt.text.toString().trim().toIntOrNull() ?: if (isDrag) 300 else 40).coerceAtLeast(1)
             card.jitter = if (isDrag) 0 else (jitEt.text.toString().trim().toIntOrNull() ?: 0).coerceAtLeast(0)
             card.blocking = if (isDrag) true else swBlock.isChecked
+            if (selType == "tap") {
+                if (isDrag) {
+                    card.type = "drag"
+                    val pts = listOf(selA, selB).filter { it.isNotBlank() }
+                    card.ptPath = ArrayList(pts)
+                    card.segDurs = if (pts.size >= 2) mutableListOf(card.dur) else mutableListOf()
+                    card.syncDragSummary()
+                } else {
+                    card.type = "tap"
+                }
+                card.detached = false
+            } else {
+                card.type = "elseClick"
+            }
             save(); rebuild()
         }
     }
@@ -2855,6 +3197,35 @@ class ProgrammingActivity : AppCompatActivity() {
     private fun editTap(card: Card) {
         val allowed = CardRules.availableDetectedSnapIds(flow, card)
         val box = formBox()
+        var selType = "tap"
+        val typeTray = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            background = rounded(colPanel, 10f, colBorder, 1f)
+            setPadding(dp(4f), dp(4f), dp(4f), dp(4f))
+        }
+        val typeA = text("click（独立）", 12.5f, colSub, true).apply {
+            gravity = Gravity.CENTER
+            minHeight = dp(38f)
+            setPadding(0, dp(6f), 0, dp(6f))
+        }
+        val typeB = text("else click（接分支）", 12.5f, colSub, true).apply {
+            gravity = Gravity.CENTER
+            minHeight = dp(38f)
+            setPadding(0, dp(6f), 0, dp(6f))
+        }
+        fun refreshTypeTray() {
+            val isTap = selType == "tap"
+            typeA.setTextColor(if (isTap) Color.WHITE else colSub)
+            typeA.background = if (isTap) rounded(COL_TAP, 8f) else rounded(Color.TRANSPARENT, 8f)
+            typeB.setTextColor(if (!isTap) Color.WHITE else colSub)
+            typeB.background = if (!isTap) rounded(COL_BRANCH, 8f) else rounded(Color.TRANSPARENT, 8f)
+        }
+        typeA.setOnClickListener { selType = "tap"; refreshTypeTray() }
+        typeB.setOnClickListener { selType = "elseClick"; refreshTypeTray() }
+        typeTray.addView(typeA, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+        typeTray.addView(typeB, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginStart = dp(4f) })
+        box.addView(typeTray, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = dp(6f) })
+        refreshTypeTray()
         var sel = card.ptA
         val ptBtn = selectRow("坐标点：" + PointRefs.displayName(flow, sel) + "  ›") { }
         ptBtn.setOnClickListener {
@@ -2883,7 +3254,11 @@ class ProgrammingActivity : AppCompatActivity() {
         }) {
             val dur = (durEt.text.toString().trim().toIntOrNull() ?: 40).coerceAtLeast(1)
             val jit = (jitEt.text.toString().trim().toIntOrNull() ?: 0).coerceAtLeast(0)
+            val changedType = card.type != selType
+            card.type = selType
+            card.dragMode = false
             card.ptA = sel; card.dur = dur; card.jitter = jit; card.blocking = swBlock.isChecked
+            if (changedType) applySwitchedBranchAttachState(card)
             save(); rebuild()
         }
     }
@@ -3185,6 +3560,37 @@ class ProgrammingActivity : AppCompatActivity() {
 
     private fun editBranch(card: Card) {
         val box = formBox()
+        var selType = if (card.type == "elif") "elif" else "if"
+        if (card.type == "if" || card.type == "elif") {
+            val typeTray = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                background = rounded(colPanel, 10f, colBorder, 1f)
+                setPadding(dp(4f), dp(4f), dp(4f), dp(4f))
+            }
+            val typeA = text("if（独立）", 13f, colSub, true).apply {
+                gravity = Gravity.CENTER
+                minHeight = dp(38f)
+                setPadding(0, dp(6f), 0, dp(6f))
+            }
+            val typeB = text("elif（接分支）", 13f, colSub, true).apply {
+                gravity = Gravity.CENTER
+                minHeight = dp(38f)
+                setPadding(0, dp(6f), 0, dp(6f))
+            }
+            fun refreshTypeTray() {
+                val isIf = selType == "if"
+                typeA.setTextColor(if (isIf) Color.WHITE else colSub)
+                typeA.background = if (isIf) rounded(COL_BRANCH, 8f) else rounded(Color.TRANSPARENT, 8f)
+                typeB.setTextColor(if (!isIf) Color.WHITE else colSub)
+                typeB.background = if (!isIf) rounded(COL_BRANCH, 8f) else rounded(Color.TRANSPARENT, 8f)
+            }
+            typeA.setOnClickListener { selType = "if"; refreshTypeTray() }
+            typeB.setOnClickListener { selType = "elif"; refreshTypeTray() }
+            typeTray.addView(typeA, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+            typeTray.addView(typeB, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginStart = dp(4f) })
+            box.addView(typeTray, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = dp(6f) })
+            refreshTypeTray()
+        }
         var sel = card.snapId
         var nf = card.notFound
         val snapBtn = selectRow("") { }
@@ -3214,9 +3620,12 @@ class ProgrammingActivity : AppCompatActivity() {
                 else -> true
             }
         }) {
+            val changedType = card.type != selType
+            card.type = selType
             card.snapId = sel
             card.notFound = nf
             card.thresholdOverride = (thrEt.text.toString().trim().toFloatOrNull() ?: 0f)
+            if (changedType) applySwitchedBranchAttachState(card)
             save(); rebuild()
         }
     }

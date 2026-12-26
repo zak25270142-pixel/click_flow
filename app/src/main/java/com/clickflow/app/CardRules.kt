@@ -16,6 +16,50 @@ object CardRules {
 
     fun isAttachedBranchTail(card: Card): Boolean = !card.detached && isBranchTail(card.type)
 
+    /** 分支尾拖出分支链或顶部被删除时，自动退化/升格为独立可执行积木 */
+    fun promoteToStandalone(type: String): String = when (type) {
+        "elif", "else" -> "if"
+        "elseClickIf" -> "clickIf"
+        "elseClick" -> "tap"
+        else -> type
+    }
+
+    /** 独立条件/点击积木并入上方分支链时，升级为对应的分支尾类型 */
+    fun upgradeToBranchTail(type: String): String = when (type) {
+        "if" -> "elif"
+        "clickIf" -> "elseClickIf"
+        "tap" -> "elseClick"
+        else -> type
+    }
+
+    /** idx 处的 if / clickIf 上方紧挨着 if / elif / clickIf / elseClickIf 时，允许一键向上拼接 */
+    fun canJoinPreviousBranch(list: List<Card>, idx: Int): Boolean {
+        if (idx <= 0 || idx >= list.size) return false
+        val cur = list[idx]
+        val prev = list[idx - 1]
+        return isBranchStarter(cur.type) && !prev.detached && isBranchHead(prev.type)
+    }
+
+    /** 执行向上拼接：if → elif，clickIf → elseClickIf */
+    fun joinWithPreviousBranch(list: List<Card>, idx: Int): Boolean {
+        if (!canJoinPreviousBranch(list, idx)) return false
+        val cur = list[idx]
+        cur.type = upgradeToBranchTail(cur.type)
+        cur.detached = false
+        return true
+    }
+
+    /** 删除合并分支链顶部头，并自动把紧跟的第二个已接入分支升格为新头部（如 elif → if） */
+    fun removeTopArmPromoteNext(list: MutableList<Card>, start: Int): Boolean {
+        if (start !in list.indices) return false
+        list.removeAt(start)
+        if (start < list.size && isAttachedBranchTail(list[start])) {
+            list[start].type = promoteToStandalone(list[start].type)
+            list[start].detached = false
+        }
+        return true
+    }
+
     /** 从 start（应为 if 或 clickIf）开始，返回分支链结束后的下标（exclusive） */
     fun chainEnd(cards: List<Card>, start: Int): Int {
         if (start !in cards.indices || !isBranchStarter(cards[start].type)) return (start + 1).coerceAtMost(cards.size)
@@ -319,4 +363,154 @@ object CardRules {
             else -> Card(type = type)
         }
     }
+
+    data class DragPreviewEdge(val ptRefs: List<String>)
+
+    data class FuncOverview(
+        val funcId: String,
+        val funcName: String,
+        val flow: Flow,
+        val usage: FlowUsage
+    )
+
+    data class FlowUsage(
+        val snapIds: Set<String> = emptySet(),
+        val absPointIds: Set<String> = emptySet(),
+        val relKeys: Set<Pair<String, String>> = emptySet(),
+        val recPathIds: Set<String> = emptySet(),
+        val dragEdges: List<DragPreviewEdge> = emptyList(),
+        val funcOverlays: List<FuncOverview> = emptyList()
+    )
+
+    /**
+     * 统计流程图中实际使用到的快照、坐标点、相对瞄准点、拖动连线、录轨曲线，以及引用的 func 子流程：
+     * - 未在流程图内引用到的组件不会出现在此结果中（用于初始态只读总览及区分编辑态未入流程组件）。
+     */
+    fun collectFlowUsage(
+        flow: Flow,
+        funcResolver: ((String) -> Flow?)? = null
+    ): FlowUsage {
+        val visitedFuncIds = HashSet<String>()
+
+        fun collectOne(curFlow: Flow): FlowUsage {
+            val snapIds = LinkedHashSet<String>()
+            val absIds = LinkedHashSet<String>()
+            val relKeys = LinkedHashSet<Pair<String, String>>()
+            val recPathIds = LinkedHashSet<String>()
+            val dragEdges = ArrayList<DragPreviewEdge>()
+            val dragKeys = HashSet<List<String>>()
+            val funcOverlays = ArrayList<FuncOverview>()
+            val snapById = curFlow.snapshots.associateBy { it.id }
+
+            fun addRef(ref: String) {
+                if (ref.isBlank()) return
+                PointRefs.parseAbs(ref)?.let { id ->
+                    absIds.add(id)
+                    return
+                }
+                PointRefs.parseRel(ref)?.let { rel ->
+                    relKeys.add(rel)
+                    snapIds.add(rel.first)
+                }
+            }
+
+            fun addEdge(refs: List<String>) {
+                val clean = refs.filter { it.isNotBlank() }
+                if (clean.size >= 2 && dragKeys.add(clean)) {
+                    dragEdges.add(DragPreviewEdge(clean))
+                }
+            }
+
+            fun scanCards(list: List<Card>) {
+                for (c in list) {
+                    when (c.type) {
+                        "tap", "multiTap" -> addRef(c.ptA)
+                        "drag", "path" -> {
+                            if (c.recPathId.isNotBlank()) {
+                                recPathIds.add(c.recPathId)
+                            } else {
+                                val pts = c.effectiveDragPoints()
+                                pts.forEach(::addRef)
+                                addEdge(pts)
+                            }
+                        }
+                        "if", "elif", "while", "delayUntil" -> {
+                            if (c.snapId.isNotBlank()) snapIds.add(c.snapId)
+                        }
+                        "clickIf", "elseClickIf" -> {
+                            if (c.snapId.isNotBlank()) snapIds.add(c.snapId)
+                            if (c.dragMode) {
+                                addRef(c.ptA)
+                                addRef(c.ptB)
+                                addEdge(listOf(c.ptA, c.ptB))
+                            } else {
+                                addRef(c.ptA)
+                            }
+                        }
+                        "elseClick" -> {
+                            if (c.dragMode) {
+                                addRef(c.ptA)
+                                addRef(c.ptB)
+                                addEdge(listOf(c.ptA, c.ptB))
+                            } else {
+                                addRef(c.ptA)
+                            }
+                        }
+                        "func" -> {
+                            val fid = c.funcId
+                            if (fid.isNotBlank() && funcResolver != null && visitedFuncIds.add(fid)) {
+                                val sub = funcResolver(fid)
+                                if (sub != null) {
+                                    val subFull = collectOne(sub)
+                                    funcOverlays.add(
+                                        FuncOverview(
+                                            funcId = fid,
+                                            funcName = sub.name.ifBlank { fid },
+                                            flow = sub,
+                                            usage = subFull.copy(funcOverlays = emptyList())
+                                        )
+                                    )
+                                    funcOverlays.addAll(subFull.funcOverlays)
+                                }
+                            }
+                        }
+                    }
+                    if (c.body.isNotEmpty()) scanCards(c.body)
+                }
+            }
+
+            scanCards(curFlow.program)
+
+            // 若被引用快照的查找范围绑定了点/其它快照相对点，将其一并纳入已使用集合
+            val visitedSnaps = HashSet<String>()
+            val queue = ArrayDeque(snapIds)
+            while (queue.isNotEmpty()) {
+                val sid = queue.removeFirst()
+                if (!visitedSnaps.add(sid)) continue
+                val s = snapById[sid] ?: continue
+                if (s.roiBound) {
+                    for (ref in listOf(s.roiA, s.roiB)) {
+                        if (ref.isBlank()) continue
+                        PointRefs.parseAbs(ref)?.let { absIds.add(it) }
+                        PointRefs.parseRel(ref)?.let { rel ->
+                            relKeys.add(rel)
+                            if (snapIds.add(rel.first)) queue.addLast(rel.first)
+                        }
+                    }
+                }
+            }
+
+            return FlowUsage(
+                snapIds = snapIds,
+                absPointIds = absIds,
+                relKeys = relKeys,
+                recPathIds = recPathIds,
+                dragEdges = dragEdges,
+                funcOverlays = funcOverlays
+            )
+        }
+
+        return collectOne(flow)
+    }
 }
+

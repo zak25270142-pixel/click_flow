@@ -72,7 +72,7 @@ class FlowRunner(
     private var frameSeq = 0
     private var cachedFrameSeq = 0
     /** 非阻塞点击暂存：相邻的非阻塞点击合并成一次多指同时点击，遇到其它积木/本轮结束/满 4 个时一起发出 */
-    private data class PendingTap(val x: Float, val y: Float, val hold: Long, val label: String)
+    private data class PendingTap(val x: Float, val y: Float, val hold: Long, val label: String, val isRel: Boolean = false)
     private val pendingTaps = ArrayList<PendingTap>()
 
     /** 当前屏幕下各快照最近一次匹配（按 上下文+快照ID+阈值 缓存，避免 func 与主流程 ID 冲突） */
@@ -151,7 +151,7 @@ class FlowRunner(
         val ok = svc.tapMany(pts)
         if (!ok) log("✗ 多指点击派发失败（×${batch.size}）")
         for (t in batch) {
-            svc.flashTap(t.x, t.y)
+            svc.flashTap(t.x, t.y, t.isRel)
             val tag = if (batch.size > 1) " · 同时×${batch.size}" else " · 不阻塞"
             log("点击［${t.label}］ @(${t.x.roundToInt()},${t.y.roundToInt()}) · ${t.hold}ms$tag")
         }
@@ -258,16 +258,17 @@ class FlowRunner(
                 val hold = card.dur.coerceAtLeast(1).toLong()
                 val x = (p.first + jx).coerceIn(0f, (sw - 1f).coerceAtLeast(0f))
                 val y = (p.second + jy).coerceIn(0f, (sh - 1f).coerceAtLeast(0f))
+                val isRel = PointRefs.parseRel(card.ptA) != null
                 if (!card.blocking) {
-                    pendingTaps.add(PendingTap(x, y, hold, name))
+                    pendingTaps.add(PendingTap(x, y, hold, name, isRel))
                     if (pendingTaps.size >= 4) flushPendingTaps()
                     return Sig.NONE
                 }
                 val ok = svc.tap(x, y, hold)
                 if (!ok) log("✗ 点击派发失败［$name］")
+                svc.flashTap(x, y, isRel)
                 delay(hold)
                 clearCache()
-                svc.flashTap(x, y)
                 log("点击［$name］ @(${x.roundToInt()},${y.roundToInt()}) · ${hold}ms")
                 return Sig.NONE
             }
@@ -286,6 +287,7 @@ class FlowRunner(
                     val totalDur = durs.sum().coerceAtLeast(1L)
                     val ok = svc.swipeTimedPath(pts, durs)
                     if (!ok) log("✗ 拖动派发失败［录轨:${rp.name}］")
+                    else svc.flashDrag(pts, durs)
                     delay(totalDur)
                     clearCache()
                     log("拖动［录轨:${rp.name}］ · ${pts.size}点 · ${totalDur}ms")
@@ -312,6 +314,7 @@ class FlowRunner(
                 val totalDur = durs.sum().coerceAtLeast(1L)
                 val ok = svc.swipeTimedPath(resolved, durs)
                 if (!ok) log("✗ 拖动派发失败［${names.joinToString(" → ")}］")
+                else svc.flashDrag(resolved, durs)
                 delay(totalDur)
                 clearCache()
                 val segHint = if (durs.size in 2..5) " (${durs.joinToString("+")}ms)" else ""
@@ -357,6 +360,7 @@ class FlowRunner(
                 val count = card.repeatCount.coerceAtLeast(1)
                 val hold = card.dur.coerceAtLeast(1).toLong()
                 val iv = card.intervalMs.coerceAtLeast(0).toLong()
+                val isRel = PointRefs.parseRel(card.ptA) != null
                 if (card.blocking) {
                     for (idx in 0 until count) {
                         checkActive()
@@ -365,8 +369,8 @@ class FlowRunner(
                         val y = (p.second + jy).coerceIn(0f, (sh - 1f).coerceAtLeast(0f))
                         val ok = svc.tap(x, y, hold)
                         if (!ok) log("✗ 连点第 ${idx + 1}/$count 次派发失败［$name］")
+                        svc.flashTap(x, y, isRel)
                         delay(hold)
-                        svc.flashTap(x, y)
                         if (idx < count - 1 && iv > 0L) delay(iv)
                     }
                     clearCache()
@@ -386,7 +390,7 @@ class FlowRunner(
                     if (count <= maxPerGesture && totalSpan <= 60_000L) {
                         val ok = svc.tapSequence(strokes)
                         if (!ok) log("✗ 连点派发失败［$name］（×$count）")
-                        svc.flashTap(p.first, p.second)
+                        svc.flashTap(p.first, p.second, isRel)
                     } else {
                         val chunks = strokes.chunked(maxPerGesture)
                         val j = scope.launch {
@@ -396,7 +400,7 @@ class FlowRunner(
                                     val base = batch.first().startMs
                                     val relBatch = batch.map { it.copy(startMs = it.startMs - base) }
                                     svc.tapSequence(relBatch)
-                                    svc.flashTap(relBatch.first().x, relBatch.first().y)
+                                    svc.flashTap(relBatch.first().x, relBatch.first().y, isRel)
                                     if (ci < chunks.lastIndex) {
                                         val nextBase = chunks[ci + 1].first().startMs
                                         delay((nextBase - base).coerceAtLeast(1L))
@@ -522,6 +526,7 @@ class FlowRunner(
             val dur = card.dur.coerceAtLeast(1).toLong()
             val ok = svc.swipe(a.first, a.second, b.first, b.second, dur)
             if (!ok) log("✗ $head 拖动派发失败［$nameA］->［$nameB］")
+            else svc.flashDrag(listOf(a, b), listOf(dur))
             delay(dur)
             clearCache()
             log("${tag}拖动［$nameA］->［$nameB］ (${a.first.roundToInt()},${a.second.roundToInt()}) → (${b.first.roundToInt()},${b.second.roundToInt()}) · ${dur}ms")
@@ -536,16 +541,17 @@ class FlowRunner(
             val hold = card.dur.coerceAtLeast(1).toLong()
             val x = (p.first + jx).coerceIn(0f, (sw - 1f).coerceAtLeast(0f))
             val y = (p.second + jy).coerceIn(0f, (sh - 1f).coerceAtLeast(0f))
+            val isRel = PointRefs.parseRel(card.ptA) != null
             if (!card.blocking) {
-                pendingTaps.add(PendingTap(x, y, hold, nameA))
+                pendingTaps.add(PendingTap(x, y, hold, nameA, isRel))
                 if (pendingTaps.size >= 4) flushPendingTaps()
                 return
             }
             val ok = svc.tap(x, y, hold)
             if (!ok) log("✗ $head 点击派发失败［$nameA］")
+            svc.flashTap(x, y, isRel)
             delay(hold)
             clearCache()
-            svc.flashTap(x, y)
             log("${tag}点击［$nameA］ @(${x.roundToInt()},${y.roundToInt()}) · ${hold}ms")
         }
     }

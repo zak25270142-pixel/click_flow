@@ -88,7 +88,7 @@ class EditOverlay(private val svc: ClickFlowService, private val store: FlowStor
 
     /** 删除模式：点亮「删除」后点画布上的点/相对锚点直接删除，与采样互斥 */
     var deleteMode = false
-        private set
+        internal set
 
     /** 录轨模式：在编辑画布上按住滑动直接采集点列与真实时间间隔，用于统一「拖动」积木 */
     var recordPathMode = false
@@ -100,6 +100,10 @@ class EditOverlay(private val svc: ClickFlowService, private val store: FlowStor
 
     /** 刚录完、待命名保存的临时轨迹（在弹窗背后实时预览） */
     var pendingRecordedPath: RecordedPath? = null
+        private set
+
+    /** 录轨抬手后正在向底层真实页面同步回放 */
+    var replayingRecordedPath = false
         private set
 
     /** 正在画布上可视化的快照 id；非空时处于「取消 / 保存」态 */
@@ -115,6 +119,26 @@ class EditOverlay(private val svc: ClickFlowService, private val store: FlowStor
     fun activePreviewPath(): RecordedPath? =
         pendingRecordedPath ?: previewPathId?.let { id -> flow.recordedPaths.firstOrNull { it.id == id } }
 
+    internal fun hasOpenInputDialog(): Boolean = inputPanel != null
+
+    private var cachedUsageFlowRef: Flow? = null
+    private var cachedUsage: CardRules.FlowUsage? = null
+
+    fun invalidateUsageCache() {
+        cachedUsage = null
+    }
+
+    fun flowUsage(): CardRules.FlowUsage {
+        val cur = cachedUsage
+        if (cur != null && cachedUsageFlowRef === flow) return cur
+        val u = CardRules.collectFlowUsage(flow) { fid ->
+            try { store.loadFunc(fid) } catch (_: Throwable) { null }
+        }
+        cachedUsageFlowRef = flow
+        cachedUsage = u
+        return u
+    }
+
     val isShowing: Boolean get() = showing
 
     fun createCanvas(): EditLayerView {
@@ -126,6 +150,7 @@ class EditOverlay(private val svc: ClickFlowService, private val store: FlowStor
     fun show(anchorX: Int, anchorY: Int, anchorCenterX: Int) {
         if (showing) return
         flow = store.load()
+        invalidateUsageCache()
         undoStack.clear()
         redoStack.clear()
         showing = true
@@ -143,6 +168,7 @@ class EditOverlay(private val svc: ClickFlowService, private val store: FlowStor
         layer?.visibility = if (layerHidden) View.INVISIBLE else View.VISIBLE
         layer?.selectedPointId = null
         layer?.selectedRelId = null
+        layer?.selectedPathId = null
         svc.setCanvasPassthrough(layerHidden)
         layer?.invalidate()
         refreshToolbar()
@@ -200,6 +226,7 @@ class EditOverlay(private val svc: ClickFlowService, private val store: FlowStor
     }
 
     fun save() {
+        invalidateUsageCache()
         try { store.save(flow) } catch (_: Throwable) {}
     }
 
@@ -324,6 +351,7 @@ class EditOverlay(private val svc: ClickFlowService, private val store: FlowStor
     private fun clearPathPreview() {
         previewPathId = null
         pendingRecordedPath = null
+        replayingRecordedPath = false
     }
 
     private fun toggleRecordPathMode() {
@@ -345,12 +373,14 @@ class EditOverlay(private val svc: ClickFlowService, private val store: FlowStor
 
     private fun exitRecordPathMode() {
         recordPathMode = false
+        replayingRecordedPath = false
         pendingRecordedPath = null
         refreshToolbar()
         layer?.invalidate()
     }
 
     fun onPathRecorded(raw: List<ClickFlowService.TouchSample>, w: Float, h: Float) {
+        if (replayingRecordedPath) return
         val samples = Flow.simplifyPathSamples(raw, w, h)
         if (samples.size < 2) {
             svc.toastX("滑动太短，请重新录制")
@@ -360,19 +390,44 @@ class EditOverlay(private val svc: ClickFlowService, private val store: FlowStor
         val rp = RecordedPath(id = "", name = defaultName, samples = samples.toMutableList())
         pendingRecordedPath = rp
         layer?.invalidate()
+        showSaveRecordedPathDialog(rp, defaultName, w, h, allowDemo = true)
+    }
+
+    private fun showSaveRecordedPathDialog(
+        rp: RecordedPath,
+        defaultName: String,
+        w: Float,
+        h: Float,
+        allowDemo: Boolean,
+        statusPrefix: String = ""
+    ) {
+        val actions = if (!allowDemo) emptyList() else listOf(
+            ActionSpec("演示", 0xFF059669.toInt(), 0xFFD1FAE5.toInt()) { vals ->
+                val typedName = vals.firstOrNull()?.trim().orEmpty().ifEmpty { defaultName }
+                // 关闭弹窗但保留待保存轨迹预览，演示完后再弹出「取消 / 保存」
+                inputCleanup = null
+                closeInputDialog()
+                replayingRecordedPath = true
+                layer?.invalidate()
+                val ptsPx = rp.samples.map { (it.x * w) to (it.y * h) }
+                val segDurs = rp.samples.drop(1).map { it.dtMs.toLong().coerceAtLeast(1L) }
+                svc.dispatchRecordedPathSync(ptsPx, segDurs) { dispatched ->
+                    replayingRecordedPath = false
+                    if (!isShowing || !recordPathMode || pendingRecordedPath !== rp) return@dispatchRecordedPathSync
+                    if (!dispatched) {
+                        svc.toastX("演示派发失败（仍可保存）")
+                    }
+                    val prefix = if (dispatched) "已完成演示 · " else ""
+                    showSaveRecordedPathDialog(rp, typedName, w, h, allowDemo = false, statusPrefix = prefix)
+                }
+            }
+        )
         showInputDialog(
             title = "保存录制轨迹",
-            message = "共 ${rp.samples.size} 个采样点 · 总时长 ${rp.totalDurationMs()}ms\n保存后可在「拖动」积木的「录轨 path」模式里选用",
+            message = "${statusPrefix}共 ${rp.samples.size} 个采样点 · 总时长 ${rp.totalDurationMs()}ms\n保存后可在「拖动」积木的「录轨 path」模式里选用",
             fields = listOf(FieldSpec("轨迹名称", defaultName, false)),
             columns = 1,
-            leadingActions = listOf(
-                ActionSpec("重录", 0xFF059669.toInt(), 0xFFD1FAE5.toInt()) {
-                    pendingRecordedPath = null
-                    closeInputDialog()
-                    layer?.invalidate()
-                    svc.toastX("请重新滑动录制轨迹")
-                }
-            )
+            leadingActions = actions
         ) { vals ->
             val nm = vals[0].trim().ifEmpty { store.uniquePathName(flow) }
             pushUndo()
@@ -415,8 +470,8 @@ class EditOverlay(private val svc: ClickFlowService, private val store: FlowStor
         flow.points.removeAll { it.id == p.id }
         Flow.sanitizeReferences(flow)
         if (layer?.selectedPointId == p.id) layer?.selectedPointId = null
-        layer?.invalidate()
         save()
+        layer?.invalidate()
     }
 
     fun deleteRel(snap: Snapshot, rp: RelPoint) {
@@ -424,8 +479,93 @@ class EditOverlay(private val svc: ClickFlowService, private val store: FlowStor
         snap.rels.removeAll { it.id == rp.id }
         Flow.sanitizeReferences(flow)
         if (layer?.selectedRelId == rp.id) layer?.selectedRelId = null
-        layer?.invalidate()
         save()
+        layer?.invalidate()
+    }
+
+    fun deleteRecordedPath(rp: RecordedPath) {
+        pushUndo()
+        flow.recordedPaths.removeAll { it.id == rp.id }
+        if (previewPathId == rp.id) previewPathId = null
+        Flow.sanitizeReferences(flow)
+        if (layer?.selectedPathId == rp.id) layer?.selectedPathId = null
+        save()
+        layer?.invalidate()
+    }
+
+    fun openRecordedPathEditor(rp: RecordedPath) {
+        val (swi, shi) = svc.displaySize()
+        val sw = swi.toFloat()
+        val sh = shi.toFloat()
+        val first = rp.samples.firstOrNull()
+        val last = rp.samples.lastOrNull()
+        val sx = Math.round((first?.x ?: 0f) * sw)
+        val sy = Math.round((first?.y ?: 0f) * sh)
+        val ex = Math.round((last?.x ?: 0f) * sw)
+        val ey = Math.round((last?.y ?: 0f) * sh)
+        val curTotalMs = rp.totalDurationMs()
+        val actions = mutableListOf(
+            ActionSpec("删除", 0xFF991B1B.toInt(), 0xFFFEE2E2.toInt()) { _ ->
+                closeInputDialog()
+                deleteRecordedPath(rp)
+            }
+        )
+        if (rp.samples.size >= 2) {
+            actions.add(
+                ActionSpec("演示", 0xFF059669.toInt(), 0xFFD1FAE5.toInt()) { _ ->
+                    closeInputDialog()
+                    if (replayingRecordedPath) return@ActionSpec
+                    replayingRecordedPath = true
+                    layer?.invalidate()
+                    val ptsPx = rp.samples.map { (it.x * sw) to (it.y * sh) }
+                    val segDurs = rp.samples.drop(1).map { it.dtMs.toLong().coerceAtLeast(1L) }
+                    svc.dispatchRecordedPathSync(ptsPx, segDurs) { dispatched ->
+                        replayingRecordedPath = false
+                        layer?.invalidate()
+                        if (!dispatched) svc.toastX("演示派发失败")
+                    }
+                }
+            )
+        }
+        showInputDialog(
+            title = "录制轨迹设置",
+            message = "共 ${rp.samples.size} 个采样点 · 起点(${sx}px, ${sy}px) → 终点(${ex}px, ${ey}px)",
+            fields = listOf(
+                FieldSpec("名称", rp.name, numeric = false),
+                FieldSpec("总时长（ms）", curTotalMs.toString(), numeric = true)
+            ),
+            columns = 1,
+            leadingActions = actions
+        ) { vals ->
+            val nm = vals[0].trim()
+            val newDur = vals[1].trim().toIntOrNull()
+            val minDur = (rp.samples.size - 1).coerceAtLeast(10)
+            when {
+                nm.isEmpty() -> { svc.toastX("名称不能为空"); false }
+                newDur == null || newDur < minDur -> { svc.toastX("总时长至少 ${minDur}ms"); false }
+                else -> {
+                    pushUndo()
+                    rp.name = nm
+                    if (newDur != curTotalMs && rp.samples.size >= 2) {
+                        val oldSum = rp.samples.drop(1).sumOf { it.dtMs.coerceAtLeast(1) }.coerceAtLeast(1)
+                        var acc = 0
+                        for (i in 1 until rp.samples.size) {
+                            val curDt = rp.samples[i].dtMs.coerceAtLeast(1)
+                            val scaled = if (i == rp.samples.lastIndex) {
+                                (newDur - acc).coerceAtLeast(1)
+                            } else {
+                                Math.round(curDt.toDouble() * newDur / oldSum).toInt().coerceAtLeast(1)
+                            }
+                            rp.samples[i].dtMs = scaled
+                            acc += scaled
+                        }
+                    }
+                    save()
+                    layer?.invalidate()
+                    true
+                }
+            }
+        }
     }
 
     /** 服务统一切换眼睛：显示/隐藏编辑画布并同步触摸穿透 */
@@ -474,6 +614,7 @@ class EditOverlay(private val svc: ClickFlowService, private val store: FlowStor
         loadPreviewBitmap(snapId)
         layer?.selectedPointId = null
         layer?.selectedRelId = null
+        layer?.selectedPathId = null
         deleteMode = false
         recordPathMode = false
         clearPathPreview()
@@ -497,6 +638,7 @@ class EditOverlay(private val svc: ClickFlowService, private val store: FlowStor
         tempSampleActive = false
         deleteMode = false
         layer?.selectedPointId = null
+        layer?.selectedPathId = null
         updateUndoButtons()
         refreshToolbar()
         layer?.invalidate()
@@ -580,11 +722,13 @@ class EditOverlay(private val svc: ClickFlowService, private val store: FlowStor
 
     private fun applyState(st: UndoState) {
         flow = Flow.fromJson(JSONObject(st.json))
+        invalidateUsageCache()
         tempSampleActive = st.sampleActive
         sampleRect = RectF(st.sl, st.st, st.sr, st.sb)
         closeAllPanels()
         layer?.selectedPointId = null
         layer?.selectedRelId = null
+        layer?.selectedPathId = null
         deleteMode = false
         val pid = st.previewId?.takeIf { id -> flow.snapshots.any { it.id == id } }
         previewId = pid
@@ -1200,7 +1344,7 @@ class EditOverlay(private val svc: ClickFlowService, private val store: FlowStor
             setOnClickListener { removePicker() }
         })
         card.addView(foot)
-        val cardW = min((swi * 0.90f).toInt(), px(460f))
+        val cardW = min((swi * 0.85f).toInt(), px(390f))
         root.addView(card, FrameLayout.LayoutParams(cardW, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER))
         try {
             wm.addView(root, panelLp())
@@ -1380,7 +1524,7 @@ class EditOverlay(private val svc: ClickFlowService, private val store: FlowStor
         })
         card.addView(foot)
 
-        val cardW = min((swi * 0.92f).toInt(), px(500f))
+        val cardW = min((swi * 0.86f).toInt(), px(410f))
         root.addView(card, FrameLayout.LayoutParams(cardW, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER))
         try {
             wm.addView(root, panelLp())
@@ -1515,12 +1659,7 @@ class EditOverlay(private val svc: ClickFlowService, private val store: FlowStor
                     marginStart = px(5f)
                 })
                 row.addView(pill("删除", pal.dangerFg, pal.dangerBg, pal.dangerStroke) {
-                    pushUndo()
-                    flow.recordedPaths.removeAll { it.id == rp.id }
-                    if (previewPathId == rp.id) previewPathId = null
-                    Flow.sanitizeReferences(flow)
-                    save()
-                    layer?.invalidate()
+                    deleteRecordedPath(rp)
                     removeLib()
                     openRecordedPathList()
                 }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
@@ -1567,7 +1706,7 @@ class EditOverlay(private val svc: ClickFlowService, private val store: FlowStor
         })
         card.addView(foot)
 
-        val cardW = min((swi * 0.92f).toInt(), px(500f))
+        val cardW = min((swi * 0.86f).toInt(), px(410f))
         root.addView(card, FrameLayout.LayoutParams(cardW, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER))
         try {
             wm.addView(root, panelLp())
@@ -1614,7 +1753,7 @@ class EditOverlay(private val svc: ClickFlowService, private val store: FlowStor
             addView(body, ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
         }
         card.scrollBody = scroll
-        val cardW = min((swi * 0.93f).toInt(), px(520f))
+        val cardW = min((swi * 0.87f).toInt(), px(420f))
         root.addView(card, FrameLayout.LayoutParams(cardW, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER))
 
         fun tv(s: String, size: Float, color: Int, bold: Boolean = false): TextView =
@@ -2005,7 +2144,7 @@ class EditOverlay(private val svc: ClickFlowService, private val store: FlowStor
             addView(body, ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
         }
         card.scrollBody = dialogScroll
-        val cardW = min((swi * 0.91f).toInt(), px(500f))
+        val cardW = min((swi * 0.86f).toInt(), px(400f))
         root.addView(card, FrameLayout.LayoutParams(cardW, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER))
 
         val head = LinearLayout(svc).apply {
@@ -2158,18 +2297,35 @@ class EditOverlay(private val svc: ClickFlowService, private val store: FlowStor
             gravity = Gravity.END
             setPadding(0, px(10f), 0, 0)
         }
+        val isDark = AppPrefs.isDark(svc)
         for ((ai, act) in leadingActions.withIndex()) {
+            val isDelete = act.label.contains("删除")
+            val actFg = when {
+                isDelete -> pal.dangerFg
+                isDark -> 0xFF6EE7B7.toInt()
+                else -> act.fg
+            }
+            val actBg = when {
+                isDelete -> pal.dangerBg
+                isDark -> 0xFF064E3B.toInt()
+                else -> act.bg
+            }
+            val actStroke = when {
+                isDelete -> pal.dangerStroke
+                isDark -> 0xFF10B981.toInt()
+                else -> 0xFF6EE7B7.toInt()
+            }
             foot.addView(TextView(svc).apply {
                 text = act.label
                 textSize = 13f
-                setTextColor(pal.dangerFg)
+                setTextColor(actFg)
                 setTypeface(typeface, android.graphics.Typeface.BOLD)
                 gravity = Gravity.CENTER
                 setPadding(px(14f), px(9f), px(14f), px(9f))
                 background = GradientDrawable().apply {
                     cornerRadius = px(10f).toFloat()
-                    setColor(pal.dangerBg)
-                    setStroke(px(1.2f).coerceAtLeast(1), pal.dangerStroke)
+                    setColor(actBg)
+                    setStroke(px(1.2f).coerceAtLeast(1), actStroke)
                 }
                 setOnClickListener {
                     val vals = edits.map { it.text.toString() }
@@ -2241,12 +2397,12 @@ class EditOverlay(private val svc: ClickFlowService, private val store: FlowStor
         if (Math.abs(v - Math.round(v)) < 0.005f) Math.round(v).toString() else String.format(Locale.US, "%.2f", v).trimEnd('0').trimEnd('.')
 }
 
-/** 坐标点标记绘制（编辑层与只读布局预览共用）：短名/编号直接居中画在圆内，长名使用高对比带白边胶囊 */
+/** 坐标点/快照/轨迹标记绘制（编辑层与只读布局预览共用）：支持「轻量清爽」总览态与「豪华高亮」可操作/选中态 */
 class MarkerArt(private val dp: Float) {
-    // 普通点击（+点）：透明内底 + 深夹浅（墨绿夹淡绿）
-    private val COL_POINT_DARK = 0xF514532D.toInt()
-    private val COL_POINT_LIGHT = 0xFA86EFAC.toInt()
-    private val COL_POINT_TEXT = 0xFFDCFCE7.toInt()
+    // 普通点击（+点）：透明内底 + 深夹浅（深蓝夹亮蓝，与绿色拖动轨迹区分）
+    private val COL_POINT_DARK = 0xF51E3A8A.toInt()
+    private val COL_POINT_LIGHT = 0xFA60A5FA.toInt()
+    private val COL_POINT_TEXT = 0xFFDBEAFE.toInt()
 
     // 快照瞄准点：透明内底 + 深夹浅（暗橙夹橙色）
     private val COL_ANCHOR_DARK = 0xF57C2D12.toInt()
@@ -2290,8 +2446,103 @@ class MarkerArt(private val dp: Float) {
     }
     private val pillRect = RectF()
 
-    /** 统一半径：普通点与快照相对锚点占用完全相同的空间 */
-    private fun markerRadius(sel: Boolean): Float = (if (sel) 12.5f else 11.5f) * dp
+    private val snapLightHalo = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        color = 0x660B1118
+        strokeWidth = 2.0f * dp
+        pathEffect = DashPathEffect(floatArrayOf(5f * dp, 4f * dp), 0f)
+    }
+    private val snapLightStroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        color = 0xB8FFFFFF.toInt()
+        strokeWidth = 1.1f * dp
+        pathEffect = DashPathEffect(floatArrayOf(5f * dp, 4f * dp), 0f)
+    }
+    private val snapRichFill = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+        color = 0x1CF97316
+    }
+    private val snapRichHalo = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        color = 0xDD0B1118.toInt()
+        strokeWidth = 2.8f * dp
+        pathEffect = DashPathEffect(floatArrayOf(6f * dp, 4f * dp), 0f)
+    }
+    private val snapRichStroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        color = 0xFFFDBA74.toInt()
+        strokeWidth = 1.6f * dp
+        pathEffect = DashPathEffect(floatArrayOf(6f * dp, 4f * dp), 0f)
+    }
+
+    private val edgePath = Path()
+    private val dragEdgeHalo = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        color = 0x55064E3B
+        strokeWidth = 3.2f * dp
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
+    }
+    private val dragEdgeStroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        color = 0xAA10B981.toInt()
+        strokeWidth = 1.5f * dp
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
+        pathEffect = DashPathEffect(floatArrayOf(5f * dp, 4f * dp), 0f)
+    }
+
+    private val curvePath = Path()
+    private val curveSelGlow = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        color = 0x6638BDF8
+        strokeWidth = 9.2f * dp
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
+    }
+    private val curveLightHalo = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        color = 0x55064E3B
+        strokeWidth = 3.4f * dp
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
+    }
+    private val curveLightStroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        color = 0xAA10B981.toInt()
+        strokeWidth = 1.8f * dp
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
+    }
+    private val curveRichHalo = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        color = 0xCC064E3B.toInt()
+        strokeWidth = 6.4f * dp
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
+    }
+    private val curveRichStroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        color = 0xF210B981.toInt()
+        strokeWidth = 3.2f * dp
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
+    }
+    private val linkHalo = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+    }
+    private val linkStroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+    }
+
+    /** 半径：轻量总览紧凑（7.8dp），豪华编辑态饱满清晰（12dp / 13dp） */
+    private fun markerRadius(sel: Boolean, rich: Boolean): Float = when {
+        !rich && !sel -> 7.8f * dp
+        sel -> 13.0f * dp
+        else -> 12.0f * dp
+    }
 
     /** 把「点1」→「1」或 1~2 字短名提取出来直接画进圆圈中间；长名称返回 null 走外部标签 */
     fun compactCenterLabel(name: String): String? {
@@ -2301,19 +2552,19 @@ class MarkerArt(private val dp: Float) {
         return if (clean.length in 1..2) clean else null
     }
 
-    /** 绘制带深色细描边的居中文字，确保全透明背景在深/浅/花底色上均清晰可读 */
     private fun drawOutlinedCenterText(
         c: Canvas,
         s: String,
         cx: Float,
         cy: Float,
         sizeSp: Float,
+        outlineDp: Float,
         fillColor: Int,
         outlineColor: Int
     ) {
         val sz = sizeSp * dp
         textStroke.textSize = sz
-        textStroke.strokeWidth = 3.0f * dp
+        textStroke.strokeWidth = outlineDp * dp
         textStroke.color = outlineColor
         textFill.textSize = sz
         textFill.color = fillColor
@@ -2323,26 +2574,42 @@ class MarkerArt(private val dp: Float) {
         c.drawText(s, cx, by, textFill)
     }
 
-    /** 绘制「深夹浅」双层高对比环（外缘深、中芯浅、内缘深） */
-    private fun drawContrastRing(c: Canvas, cx: Float, cy: Float, r: Float, darkColor: Int, lightColor: Int) {
+    private fun drawContrastRing(
+        c: Canvas,
+        cx: Float,
+        cy: Float,
+        r: Float,
+        darkColor: Int,
+        lightColor: Int,
+        rich: Boolean
+    ) {
         halo.color = darkColor
-        halo.strokeWidth = 4.6f * dp
+        halo.strokeWidth = (if (rich) 4.8f else 2.6f) * dp
         c.drawCircle(cx, cy, r, halo)
         stroke.color = lightColor
-        stroke.strokeWidth = 2.2f * dp
+        stroke.strokeWidth = (if (rich) 2.3f else 1.45f) * dp
         c.drawCircle(cx, cy, r, stroke)
     }
 
-    fun drawLabel(c: Canvas, s: String, cx: Float, cy: Float, sizeSp: Float, borderColor: Int = 0x80FFFFFF.toInt()) {
+    fun drawLabel(
+        c: Canvas,
+        s: String,
+        cx: Float,
+        cy: Float,
+        sizeSp: Float,
+        borderColor: Int = 0x80FFFFFF.toInt(),
+        bgColor: Int = 0xE60F172A.toInt()
+    ) {
         val sz = sizeSp * dp
         textFill.textSize = sz
         textFill.color = Color.WHITE
         val fm = textFill.fontMetrics
         val tw = textFill.measureText(s)
-        val padH = 7f * dp
-        val padV = 3f * dp
+        val padH = if (sizeSp < 9.5f) 5.5f * dp else 7f * dp
+        val padV = if (sizeSp < 9.5f) 2.0f * dp else 3f * dp
         val halfH = (fm.descent - fm.ascent) / 2f + padV
         pillRect.set(cx - tw / 2f - padH, cy - halfH, cx + tw / 2f + padH, cy + halfH)
+        pillBg.color = bgColor
         c.drawRoundRect(pillRect, halfH, halfH, pillBg)
         pillBorder.color = borderColor
         pillBorder.strokeWidth = 1f * dp
@@ -2351,83 +2618,292 @@ class MarkerArt(private val dp: Float) {
         c.drawText(s, cx, by, textFill)
     }
 
-    /** 绘制作用于普通「+点」的圆形标记（透明内底 + 墨绿夹淡绿环 + 居中编号，无刻线） */
-    private fun drawOrdinaryPoint(c: Canvas, cx: Float, cy: Float, r: Float, centerText: String?, sel: Boolean) {
+    /** 普通「+点」标记：rich=false 轻量清爽蓝环；rich=true 豪华外光晕加厚对比环 */
+    private fun drawOrdinaryPoint(
+        c: Canvas,
+        cx: Float,
+        cy: Float,
+        r: Float,
+        centerText: String?,
+        sel: Boolean,
+        rich: Boolean
+    ) {
         if (sel) {
             stroke.color = COL_SELECT
-            stroke.strokeWidth = 1.9f * dp
-            c.drawCircle(cx, cy, r + 3.4f * dp, stroke)
+            stroke.strokeWidth = 2.2f * dp
+            c.drawCircle(cx, cy, r + 3.6f * dp, stroke)
+        } else if (rich) {
+            stroke.color = 0x553B82F6
+            stroke.strokeWidth = 3.2f * dp
+            c.drawCircle(cx, cy, r + 2.8f * dp, stroke)
         }
-        drawContrastRing(c, cx, cy, r, COL_POINT_DARK, COL_POINT_LIGHT)
+        val darkCol = if (rich) COL_POINT_DARK else 0x881E3A8A.toInt()
+        val lightCol = if (rich) COL_POINT_LIGHT else 0xCC60A5FA.toInt()
+        drawContrastRing(c, cx, cy, r, darkCol, lightCol, rich)
         if (centerText != null) {
-            val sz = if (centerText.length == 1) 11f else 9f
-            drawOutlinedCenterText(c, centerText, cx, cy, sz, COL_POINT_TEXT, COL_POINT_DARK)
+            val sz = if (rich) {
+                if (centerText.length == 1) 11f else 9f
+            } else {
+                if (centerText.length == 1) 8.4f else 7.2f
+            }
+            drawOutlinedCenterText(
+                c, centerText, cx, cy, sz,
+                if (rich) 3.0f else 2.0f,
+                if (rich) COL_POINT_TEXT else 0xDCE0F2FE.toInt(),
+                darkCol
+            )
         } else {
-            // 极小双色中心点，尽量不遮挡下方目标图标
-            fill.color = COL_POINT_DARK
-            c.drawCircle(cx, cy, 3.0f * dp, fill)
-            fill.color = COL_POINT_LIGHT
-            c.drawCircle(cx, cy, 1.8f * dp, fill)
+            fill.color = darkCol
+            c.drawCircle(cx, cy, (if (rich) 3.1f else 2.2f) * dp, fill)
+            fill.color = lightCol
+            c.drawCircle(cx, cy, (if (rich) 1.9f else 1.3f) * dp, fill)
         }
     }
 
-    /** 绘制作用于快照相对锚点的克制型瞄准点（与普通点同半径 + 透明内底 + 暗橙夹橙色环 + 内收短刻线） */
-    fun drawAnchorMarker(c: Canvas, cx: Float, cy: Float, name: String, sel: Boolean, h: Float) {
+    fun drawPoint(c: Canvas, p: Point, sel: Boolean, rich: Boolean, w: Float, h: Float) {
+        val cx = p.x * w
+        val cy = p.y * h
+        val nm = p.name.takeIf { it.isNotBlank() } ?: p.id
+        val centerTxt = compactCenterLabel(nm)
+        val r = markerRadius(sel, rich)
+        drawOrdinaryPoint(c, cx, cy, r, centerTxt, sel, rich)
+        if (centerTxt == null) {
+            val ly = (cy + r + (if (rich) 14f else 10.5f) * dp).coerceAtMost(h - 10f * dp)
+            drawLabel(
+                c, nm, cx, ly,
+                if (rich) 10.5f else 8.5f,
+                if (rich) 0xDD60A5FA.toInt() else 0x7760A5FA,
+                if (rich) 0xE60F172A.toInt() else 0x9E0F172A.toInt()
+            )
+        }
+    }
+
+    fun drawLinkLine(c: Canvas, x1: Float, y1: Float, x2: Float, y2: Float, rich: Boolean) {
+        linkHalo.color = if (rich) 0xCC0B1118.toInt() else 0x550B1118
+        linkHalo.strokeWidth = (if (rich) 3.0f else 2.0f) * dp
+        c.drawLine(x1, y1, x2, y2, linkHalo)
+        linkStroke.color = if (rich) 0xFFFACC15.toInt() else 0x99FACC15.toInt()
+        linkStroke.strokeWidth = (if (rich) 1.5f else 1.05f) * dp
+        c.drawLine(x1, y1, x2, y2, linkStroke)
+    }
+
+    /** 快照相对瞄准点：rich=false 轻量；rich=true 豪华准星 */
+    fun drawAnchorMarker(
+        c: Canvas,
+        cx: Float,
+        cy: Float,
+        name: String,
+        sel: Boolean,
+        h: Float,
+        rich: Boolean = true
+    ) {
         val centerTxt = compactCenterLabel(name)
-        val r = markerRadius(sel)
-        // 四向短刻线紧贴圆环内外，总占用空间与普通点完全一致
+        val r = markerRadius(sel, rich)
         val tickInset = when {
-            centerTxt == null -> 4.8f
-            centerTxt.length >= 2 -> 1.4f
-            else -> 3.4f
+            centerTxt == null -> if (rich) 4.8f else 3.0f
+            centerTxt.length >= 2 -> if (rich) 1.4f else 1.0f
+            else -> if (rich) 3.4f else 2.2f
         }
         val tickIn = r - tickInset * dp
-        val tickOut = r + 1.5f * dp
+        val tickOut = r + (if (rich) 1.6f else 1.0f) * dp
 
         if (sel) {
             stroke.color = COL_SELECT
-            stroke.strokeWidth = 1.9f * dp
-            c.drawCircle(cx, cy, r + 3.4f * dp, stroke)
+            stroke.strokeWidth = 2.2f * dp
+            c.drawCircle(cx, cy, r + 3.6f * dp, stroke)
+        } else if (rich) {
+            stroke.color = 0x55FB923C
+            stroke.strokeWidth = 3.2f * dp
+            c.drawCircle(cx, cy, r + 2.8f * dp, stroke)
         }
-        drawContrastRing(c, cx, cy, r, COL_ANCHOR_DARK, COL_ANCHOR_LIGHT)
+        val darkCol = if (rich) COL_ANCHOR_DARK else 0x887C2D12.toInt()
+        val lightCol = if (rich) COL_ANCHOR_LIGHT else 0xCCFB923C.toInt()
+        drawContrastRing(c, cx, cy, r, darkCol, lightCol, rich)
 
-        // 四向细准星刻线（暗橙夹橙色，与环一致）
-        halo.color = COL_ANCHOR_DARK
-        halo.strokeWidth = 3.2f * dp
+        halo.color = darkCol
+        halo.strokeWidth = (if (rich) 3.2f else 2.1f) * dp
         c.drawLine(cx - tickOut, cy, cx - tickIn, cy, halo)
         c.drawLine(cx + tickIn, cy, cx + tickOut, cy, halo)
         c.drawLine(cx, cy - tickOut, cx, cy - tickIn, halo)
         c.drawLine(cx, cy + tickIn, cx, cy + tickOut, halo)
-        stroke.color = COL_ANCHOR_LIGHT
-        stroke.strokeWidth = 1.35f * dp
+        stroke.color = lightCol
+        stroke.strokeWidth = (if (rich) 1.4f else 1.0f) * dp
         c.drawLine(cx - tickOut, cy, cx - tickIn, cy, stroke)
         c.drawLine(cx + tickIn, cy, cx + tickOut, cy, stroke)
         c.drawLine(cx, cy - tickOut, cx, cy - tickIn, stroke)
         c.drawLine(cx, cy + tickIn, cx, cy + tickOut, stroke)
 
         if (centerTxt != null) {
-            val sz = if (centerTxt.length == 1) 10.5f else 8.8f
-            drawOutlinedCenterText(c, centerTxt, cx, cy, sz, COL_ANCHOR_TEXT, COL_ANCHOR_DARK)
+            val sz = if (rich) {
+                if (centerTxt.length == 1) 10.5f else 8.8f
+            } else {
+                if (centerTxt.length == 1) 8.2f else 7.0f
+            }
+            drawOutlinedCenterText(
+                c, centerTxt, cx, cy, sz,
+                if (rich) 3.0f else 2.0f,
+                if (rich) COL_ANCHOR_TEXT else 0xDCFFEDD5.toInt(),
+                darkCol
+            )
         } else {
-            fill.color = COL_ANCHOR_DARK
-            c.drawCircle(cx, cy, 3.2f * dp, fill)
-            fill.color = COL_ANCHOR_LIGHT
-            c.drawCircle(cx, cy, 2.0f * dp, fill)
-            drawLabel(c, name, cx, (cy + r + 14f * dp).coerceAtMost(h - 10f * dp), 10.5f, 0xCCFB923C.toInt())
+            fill.color = darkCol
+            c.drawCircle(cx, cy, (if (rich) 3.2f else 2.2f) * dp, fill)
+            fill.color = lightCol
+            c.drawCircle(cx, cy, (if (rich) 2.0f else 1.3f) * dp, fill)
+            val ly = (cy + r + (if (rich) 14f else 10.5f) * dp).coerceAtMost(h - 10f * dp)
+            drawLabel(
+                c, name, cx, ly,
+                if (rich) 10.5f else 8.5f,
+                if (rich) 0xCCFB923C.toInt() else 0x77FB923C,
+                if (rich) 0xE60F172A.toInt() else 0x9E0F172A.toInt()
+            )
         }
+    }
+
+    /** 绘制快照非预览态边框：rich=false 轻量虚线+小字；rich=true 豪华半透明填充+橙色四角折角 */
+    fun drawSnapshotFrame(c: Canvas, s: Snapshot, w: Float, h: Float, rich: Boolean) {
+        val l = s.tx * w
+        val t = s.ty * h
+        val r = l + s.tw * w
+        val b = t + s.th * h
+        val cx = (l + r) / 2f
+        val cy = (t + b) / 2f
+        if (rich) {
+            c.drawRect(l, t, r, b, snapRichFill)
+            c.drawRect(l, t, r, b, snapRichHalo)
+            c.drawRect(l, t, r, b, snapRichStroke)
+            drawCornerBrackets(c, l, t, r, b, 11f * dp, 0xFFFB923C.toInt())
+            val arm = 5.5f * dp
+            halo.color = 0xEE0B1118.toInt()
+            halo.strokeWidth = 3.2f * dp
+            c.drawLine(cx - arm, cy, cx + arm, cy, halo)
+            c.drawLine(cx, cy - arm, cx, cy + arm, halo)
+            stroke.color = 0xFFFDBA74.toInt()
+            stroke.strokeWidth = 1.6f * dp
+            c.drawLine(cx - arm, cy, cx + arm, cy, stroke)
+            c.drawLine(cx, cy - arm, cx, cy + arm, stroke)
+        } else {
+            c.drawRect(l, t, r, b, snapLightHalo)
+            c.drawRect(l, t, r, b, snapLightStroke)
+            val arm = 4.2f * dp
+            halo.color = 0x770B1118
+            halo.strokeWidth = 2.2f * dp
+            c.drawLine(cx - arm, cy, cx + arm, cy, halo)
+            c.drawLine(cx, cy - arm, cx, cy + arm, halo)
+            stroke.color = 0xBBFFFFFF.toInt()
+            stroke.strokeWidth = 1.15f * dp
+            c.drawLine(cx - arm, cy, cx + arm, cy, stroke)
+            c.drawLine(cx, cy - arm, cx, cy + arm, stroke)
+        }
+        val nm = s.name.takeIf { it.isNotBlank() } ?: s.id
+        drawLabel(
+            c, nm,
+            cx.coerceIn(40f * dp, (w - 40f * dp).coerceAtLeast(40f * dp)),
+            (t - (if (rich) 12f else 9f) * dp).coerceAtLeast(14f * dp),
+            if (rich) 10.0f else 8.2f,
+            if (rich) 0xEEFB923C.toInt() else 0x66FFFFFF,
+            if (rich) 0xE60F172A.toInt() else 0x990F172A.toInt()
+        )
+    }
+
+    /** 绘制普通多点拖动箭头连线（轻量总览用） */
+    fun drawDragEdge(c: Canvas, ptsPx: List<Pair<Float, Float>>, rich: Boolean = false) {
+        if (ptsPx.size < 2) return
+        edgePath.rewind()
+        edgePath.moveTo(ptsPx[0].first, ptsPx[0].second)
+        for (i in 1 until ptsPx.size) edgePath.lineTo(ptsPx[i].first, ptsPx[i].second)
+        dragEdgeHalo.strokeWidth = (if (rich) 4.6f else 3.0f) * dp
+        dragEdgeStroke.strokeWidth = (if (rich) 2.2f else 1.45f) * dp
+        c.drawPath(edgePath, dragEdgeHalo)
+        c.drawPath(edgePath, dragEdgeStroke)
+        val prev = ptsPx[ptsPx.size - 2]
+        val end = ptsPx.last()
+        val dx = end.first - prev.first
+        val dy = end.second - prev.second
+        val len = Math.hypot(dx.toDouble(), dy.toDouble()).toFloat()
+        if (len > 4f * dp) {
+            val ang = kotlin.math.atan2(dy.toDouble(), dx.toDouble())
+            val headLen = (if (rich) 8.5f else 6.0f) * dp
+            val spread = 0.48
+            val p1x = end.first - (headLen * kotlin.math.cos(ang - spread)).toFloat()
+            val p1y = end.second - (headLen * kotlin.math.sin(ang - spread)).toFloat()
+            val p2x = end.first - (headLen * kotlin.math.cos(ang + spread)).toFloat()
+            val p2y = end.second - (headLen * kotlin.math.sin(ang + spread)).toFloat()
+            edgePath.rewind()
+            edgePath.moveTo(p1x, p1y)
+            edgePath.lineTo(end.first, end.second)
+            edgePath.lineTo(p2x, p2y)
+            c.drawPath(edgePath, dragEdgeHalo)
+            stroke.color = if (rich) 0xEE34D399.toInt() else 0xBB34D399.toInt()
+            stroke.strokeWidth = (if (rich) 2.2f else 1.5f) * dp
+            c.drawPath(edgePath, stroke)
+        }
+    }
+
+    /** 绘制录制轨迹曲线：rich=false 轻量总览细绿线；rich=true 豪华可操作粗线与起终点手柄 */
+    fun drawCurvePath(
+        c: Canvas,
+        rp: RecordedPath,
+        w: Float,
+        h: Float,
+        sel: Boolean,
+        rich: Boolean
+    ) {
+        if (rp.samples.size < 2) return
+        curvePath.rewind()
+        val s0 = rp.samples[0]
+        curvePath.moveTo(s0.x * w, s0.y * h)
+        for (i in 1 until rp.samples.size) {
+            val s = rp.samples[i]
+            curvePath.lineTo(s.x * w, s.y * h)
+        }
+        if (sel) {
+            c.drawPath(curvePath, curveSelGlow)
+        }
+        if (rich) {
+            c.drawPath(curvePath, curveRichHalo)
+            c.drawPath(curvePath, curveRichStroke)
+        } else {
+            c.drawPath(curvePath, curveLightHalo)
+            c.drawPath(curvePath, curveLightStroke)
+        }
+        val end = rp.samples.last()
+        val sx = s0.x * w; val sy = s0.y * h
+        val ex = end.x * w; val ey = end.y * h
+        if (sel) {
+            stroke.color = COL_SELECT
+            stroke.strokeWidth = 2.0f * dp
+            c.drawCircle(sx, sy, 9.5f * dp, stroke)
+            c.drawCircle(ex, ey, 12.2f * dp, stroke)
+        }
+        fill.color = if (rich) 0xDD0B1118.toInt() else 0x770B1118
+        c.drawCircle(sx, sy, (if (rich) 7.2f else 4.2f) * dp, fill)
+        fill.color = if (rich) 0xFF34D399.toInt() else 0xBB34D399.toInt()
+        c.drawCircle(sx, sy, (if (rich) 5.2f else 2.8f) * dp, fill)
+
+        fill.color = if (rich) 0xDD0B1118.toInt() else 0x770B1118
+        c.drawCircle(ex, ey, (if (rich) 10.0f else 5.4f) * dp, fill)
+        fill.color = if (rich) 0xFF059669.toInt() else 0xBB059669.toInt()
+        c.drawCircle(ex, ey, (if (rich) 7.5f else 3.8f) * dp, fill)
+
+        val label = if (rp.id.isBlank()) "待保存 · ${rp.totalDurationMs()}ms" else "${rp.name} · ${rp.totalDurationMs()}ms"
+        drawLabel(
+            c, label,
+            sx.coerceIn(56f * dp, (w - 56f * dp).coerceAtLeast(56f * dp)),
+            (sy - (if (rich) 18f else 13f) * dp).coerceAtLeast(22f * dp),
+            if (rich) 10.5f else 8.4f,
+            if (sel) COL_SELECT else if (rich) 0xEE10B981.toInt() else 0x7710B981,
+            if (rich) 0xE60F172A.toInt() else 0x9E0F172A.toInt()
+        )
     }
 
     /** 绘制干脆利落的四角 L 型取景折角（无笨重大圆球） */
     fun drawCornerBrackets(c: Canvas, l: Float, t: Float, r: Float, b: Float, armLen: Float, color: Int) {
         val len = armLen.coerceAtMost(min(r - l, b - t) / 2.2f).coerceAtLeast(5f * dp)
         fun pass(p: Paint) {
-            // 左上
             c.drawLine(l, t, l + len, t, p); c.drawLine(l, t, l, t + len, p)
-            // 右上
             c.drawLine(r - len, t, r, t, p); c.drawLine(r, t, r, t + len, p)
-            // 左下
             c.drawLine(l, b - len, l, b, p); c.drawLine(l, b, l + len, b, p)
-            // 右下
             c.drawLine(r - len, b, r, b, p); c.drawLine(r, b - len, r, b, p)
         }
         halo.color = 0xEE0B1118.toInt()
@@ -2438,92 +2914,117 @@ class MarkerArt(private val dp: Float) {
         pass(stroke)
     }
 
-    fun drawAll(c: Canvas, flow: Flow, selectedPointId: String?, w: Float, h: Float) {
+    fun drawAll(c: Canvas, flow: Flow, selectedPointId: String?, w: Float, h: Float, rich: Boolean = true) {
         if (w <= 0f || h <= 0f) return
         for (p in flow.points) {
-            val cx = p.x * w
-            val cy = p.y * h
             val sel = p.id == selectedPointId
-            val nm = p.name.takeIf { it.isNotBlank() } ?: p.id
-            val centerTxt = compactCenterLabel(nm)
-            val r = markerRadius(sel)
-            drawOrdinaryPoint(c, cx, cy, r, centerTxt, sel)
-            if (centerTxt == null) {
-                drawLabel(c, nm, cx, (cy + r + 14f * dp).coerceAtMost(h - 10f * dp), 10.5f, 0xCC86EFAC.toInt())
-            }
+            drawPoint(c, p, sel, rich || sel, w, h)
         }
     }
 }
 
 /**
- * 只读布局预览层 + 运行时可视化：
- *  - 常显：绝对坐标点、各快照拍摄框（黑虚线+中心十字）、相对锚点（橙圈+黄连线）
- *  - 运行时特效（各 0.1s）：点击位置高亮圈、识别命中绿色虚线框、未命中在查找范围中心打红 X
- *  - 眼睛睁着时运行也不隐藏；标记/特效矩形通过 maskedRects() 从模板查找中剔除，避免干扰识别
+ * 只读布局预览层（初始态总览） + 运行时可视化：
+ *  - 初始态仅以轻量清爽样式绘出流程图中实际用到的快照、坐标点、相对瞄准点、拖动连线与录轨曲线（含引用的 func 子流程）
+ *  - 未被任何流程卡片引用的组件不显示，保证总览视图清晰克制
+ *  - 运行时无操作不常显底图，仅展示 0.16s 瞬时交互与识别反馈；眼睛睁着时标记区域通过 maskedRects() 剔除
  */
-class LayoutPreviewView(private val svc: ClickFlowService, private val flow: Flow) : View(svc) {
+class LayoutPreviewView(
+    private val svc: ClickFlowService,
+    private val flow: Flow,
+    funcLoader: (String) -> Flow? = { svc.loadFuncFlow(it) }
+) : View(svc) {
     private val dp = resources.displayMetrics.density
     private val art = MarkerArt(resources.displayMetrics.density)
+    private val usage: CardRules.FlowUsage = CardRules.collectFlowUsage(flow, funcLoader)
     private val loc = IntArray(2)
     private val lock = Any()
     private val taps = ArrayList<TapFlash>()
+    private val drags = ArrayList<DragAnim>()
     private val locates = ArrayList<LocateFlash>()
-    private data class TapFlash(val x: Float, val y: Float, val at: Long)
-    private data class LocateFlash(val found: Boolean, val l: Float, val t: Float, val r: Float, val b: Float, val at: Long, val frameSeq: Int)
+    private data class TapFlash(val x: Float, val y: Float, val isRel: Boolean, val at: Long)
+    private data class DragAnim(
+        val points: List<Pair<Float, Float>>,
+        val segDurs: List<Long>,
+        val totalDur: Long,
+        val startAt: Long
+    )
+    private data class LocateFlash(
+        val found: Boolean,
+        val l: Float,
+        val t: Float,
+        val r: Float,
+        val b: Float,
+        val roiL: Float,
+        val roiT: Float,
+        val roiR: Float,
+        val roiB: Float,
+        val at: Long,
+        val frameSeq: Int
+    )
 
-    private val dashedHalo = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.STROKE
-        color = 0xDD0B1118.toInt()
-        strokeWidth = 2.6f * dp
-        pathEffect = DashPathEffect(floatArrayOf(6f * dp, 4f * dp), 0f)
-    }
-    private val dashed = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.STROKE
-        color = Color.WHITE
-        strokeWidth = 1.4f * dp
-        pathEffect = DashPathEffect(floatArrayOf(6f * dp, 4f * dp), 0f)
-    }
-    private val crossHalo = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.STROKE
-        color = 0xEE0B1118.toInt()
-        strokeWidth = 3.6f * dp
-        strokeCap = Paint.Cap.ROUND
-    }
-    private val cross = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.STROKE
-        color = Color.WHITE
-        strokeWidth = 1.7f * dp
-        strokeCap = Paint.Cap.ROUND
-    }
-    private val linkHalo = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.STROKE
-        color = 0xCC0B1118.toInt()
-        strokeWidth = 3f * dp
-        strokeCap = Paint.Cap.ROUND
-    }
-    private val link = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.STROKE
-        color = 0xFFFACC15.toInt()
-        strokeWidth = 1.5f * dp
-        strokeCap = Paint.Cap.ROUND
-    }
-    private val tapFill = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+    private val FLASH_MS = 160L
+    private val dragPath = Path()
+
+    // 普通点击：亮起的半透明蓝点
+    private val tapBlueFill = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
-        color = 0x44FACC15
+        color = 0x773B82F6
+    }
+    private val tapBlueStroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        color = 0xEE60A5FA.toInt()
+        strokeWidth = 2.4f * dp
+    }
+    // 相对瞄准点：亮起的半透明黄点
+    private val tapYellowFill = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+        color = 0x77FACC15
+    }
+    private val tapYellowStroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        color = 0xFFFDE047.toInt()
+        strokeWidth = 2.4f * dp
     }
     private val tapHalo = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
-        color = 0xCC0B1118.toInt()
-        strokeWidth = 4.6f * dp
-    }
-    private val tapStroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.STROKE
-        color = 0xFFFACC15.toInt()
-        strokeWidth = 2.4f * dp
+        color = 0xBB0B1118.toInt()
+        strokeWidth = 4.4f * dp
     }
     private val tapDot = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
         color = Color.WHITE
+    }
+    // 拖动过程：半透明绿线 + 移动的半透明绿点
+    private val dragTrailHalo = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        color = 0x88064E3B.toInt()
+        strokeWidth = 5f * dp
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
+    }
+    private val dragTrailLine = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        color = 0x8810B981.toInt()
+        strokeWidth = 2.6f * dp
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
+    }
+    private val dragDotFill = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+        color = 0x9910B981.toInt()
+    }
+    private val dragDotStroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        color = 0xEE6EE7B7.toInt()
+        strokeWidth = 2.2f * dp
+    }
+    // 检测范围提示框（淡蓝虚线）
+    private val roiSearchBox = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        color = 0xBB38BDF8.toInt()
+        strokeWidth = 1.6f * dp
+        pathEffect = DashPathEffect(floatArrayOf(5f * dp, 4f * dp), 0f)
     }
     private val foundHalo = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
@@ -2536,6 +3037,12 @@ class LayoutPreviewView(private val svc: ClickFlowService, private val flow: Flo
         color = 0xFF22C55E.toInt()
         strokeWidth = 2.2f * dp
         pathEffect = DashPathEffect(floatArrayOf(7f * dp, 4f * dp), 0f)
+    }
+    private val missBox = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        color = 0xCCEF4444.toInt()
+        strokeWidth = 1.8f * dp
+        pathEffect = DashPathEffect(floatArrayOf(6f * dp, 4f * dp), 0f)
     }
     private val xHalo = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
@@ -2550,29 +3057,115 @@ class LayoutPreviewView(private val svc: ClickFlowService, private val flow: Flo
         strokeCap = Paint.Cap.ROUND
     }
 
-    fun flashTap(x: Float, y: Float) {
+    internal fun previewUsage(): CardRules.FlowUsage = usage
+
+    private fun resolveRefPx(src: Flow, ref: String, w: Float, h: Float): Pair<Float, Float>? {
+        PointRefs.parseAbs(ref)?.let { id ->
+            val p = src.points.firstOrNull { it.id == id } ?: return null
+            return p.x * w to p.y * h
+        }
+        val rel = PointRefs.parseRel(ref) ?: return null
+        val owner = src.snapshots.firstOrNull { it.id == rel.first } ?: return null
+        val rp = owner.rel(rel.second) ?: return null
+        return ((owner.tx + owner.tw / 2f) * w + rp.dx) to ((owner.ty + owner.th / 2f) * h + rp.dy)
+    }
+
+    private fun drawOverviewScope(canvas: Canvas, src: Flow, u: CardRules.FlowUsage, w: Float, h: Float) {
+        for (s in src.snapshots) {
+            if (s.id !in u.snapIds) continue
+            art.drawSnapshotFrame(canvas, s, w, h, rich = false)
+        }
+        for (edge in u.dragEdges) {
+            val pts = edge.ptRefs.mapNotNull { resolveRefPx(src, it, w, h) }
+            if (pts.size >= 2) art.drawDragEdge(canvas, pts, rich = false)
+        }
+        for (rp in src.recordedPaths) {
+            if (rp.id in u.recPathIds) {
+                art.drawCurvePath(canvas, rp, w, h, sel = false, rich = false)
+            }
+        }
+        for (p in src.points) {
+            if (p.id in u.absPointIds) {
+                art.drawPoint(canvas, p, sel = false, rich = false, w = w, h = h)
+            }
+        }
+        for (s in src.snapshots) {
+            if (s.id !in u.snapIds) continue
+            val cx = (s.tx + s.tw / 2f) * w; val cy = (s.ty + s.th / 2f) * h
+            for (rp in s.rels) {
+                if ((s.id to rp.id) !in u.relKeys) continue
+                val x = cx + rp.dx; val y = cy + rp.dy
+                art.drawLinkLine(canvas, x, y, cx, cy, rich = false)
+                val nm = rp.name.takeIf { it.isNotBlank() } ?: rp.id
+                art.drawAnchorMarker(canvas, x, y, nm, sel = false, h = h, rich = false)
+            }
+        }
+    }
+
+    fun flashTap(x: Float, y: Float, isRel: Boolean = false) {
         val now = SystemClock.uptimeMillis()
-        synchronized(lock) { taps.add(TapFlash(x, y, now)) }
+        synchronized(lock) { taps.add(TapFlash(x, y, isRel, now)) }
         invalidate()
-        postDelayed({ invalidate() }, 130)
+        postDelayed({ invalidate() }, FLASH_MS + 20L)
+    }
+
+    fun flashDrag(points: List<Pair<Float, Float>>, segDurs: List<Long>) {
+        if (points.size < 2) return
+        val safeDurs = if (segDurs.size >= points.size - 1) {
+            segDurs.take(points.size - 1).map { it.coerceAtLeast(1L) }
+        } else {
+            List(points.size - 1) { 150L }
+        }
+        val total = safeDurs.sum().coerceAtLeast(1L)
+        val now = SystemClock.uptimeMillis()
+        synchronized(lock) {
+            drags.removeAll { now - it.startAt >= it.totalDur + FLASH_MS }
+            drags.add(DragAnim(points.toList(), safeDurs, total, now))
+        }
+        invalidate()
     }
 
     fun flashLocate(found: Boolean, left: Int, top: Int, w: Int, h: Int, roi: Rect, frameSeq: Int) {
         val now = SystemClock.uptimeMillis()
         val f = if (found) {
-            LocateFlash(true, left.toFloat(), top.toFloat(), (left + w).toFloat(), (top + h).toFloat(), now, frameSeq)
+            LocateFlash(
+                true,
+                left.toFloat(), top.toFloat(), (left + w).toFloat(), (top + h).toFloat(),
+                roi.left.toFloat(), roi.top.toFloat(), roi.right.toFloat(), roi.bottom.toFloat(),
+                now, frameSeq
+            )
         } else {
             val cx = roi.exactCenterX(); val cy = roi.exactCenterY()
-            LocateFlash(false, cx, cy, cx, cy, now, frameSeq)
+            LocateFlash(
+                false,
+                cx, cy, cx, cy,
+                roi.left.toFloat(), roi.top.toFloat(), roi.right.toFloat(), roi.bottom.toFloat(),
+                now, frameSeq
+            )
         }
         synchronized(lock) {
-            // 同一帧上的多次比对结果归为一组：清掉上一帧的，全部刷新为“现在”一起显示
-            locates.removeAll { it.frameSeq != frameSeq || now - it.at >= 100L }
+            locates.removeAll { it.frameSeq != frameSeq || now - it.at >= FLASH_MS }
             for (i in locates.indices) locates[i] = locates[i].copy(at = now)
             locates.add(f)
         }
         invalidate()
-        postDelayed({ invalidate() }, 130)
+        postDelayed({ invalidate() }, FLASH_MS + 20L)
+    }
+
+    private fun interpolateDragPoint(d: DragAnim, elapsed: Long): Pair<Float, Float> {
+        if (elapsed <= 0L) return d.points.first()
+        var acc = 0L
+        for (i in d.segDurs.indices) {
+            val seg = d.segDurs[i]
+            if (elapsed <= acc + seg) {
+                val frac = ((elapsed - acc).toFloat() / seg.toFloat()).coerceIn(0f, 1f)
+                val a = d.points[i]
+                val b = d.points[i + 1]
+                return (a.first + (b.first - a.first) * frac) to (a.second + (b.second - a.second) * frac)
+            }
+            acc += seg
+        }
+        return d.points.last()
     }
 
     override fun onDraw(canvas: Canvas) {
@@ -2581,45 +3174,31 @@ class LayoutPreviewView(private val svc: ClickFlowService, private val flow: Flo
         val w = sw.toFloat(); val h = sh.toFloat()
         canvas.save()
         canvas.translate(-loc[0].toFloat(), -loc[1].toFloat())
-        for (s in flow.snapshots) {
-            val l = s.tx * w; val t = s.ty * h
-            val r = l + s.tw * w; val b = t + s.th * h
-            canvas.drawRect(l, t, r, b, dashedHalo)
-            canvas.drawRect(l, t, r, b, dashed)
-            val cx = (l + r) / 2f; val cy = (t + b) / 2f
-            val arm = 7f * dp
-            canvas.drawLine(cx - arm, cy, cx + arm, cy, crossHalo)
-            canvas.drawLine(cx, cy - arm, cx, cy + arm, crossHalo)
-            canvas.drawLine(cx - arm, cy, cx + arm, cy, cross)
-            canvas.drawLine(cx, cy - arm, cx, cy + arm, cross)
-        }
-        art.drawAll(canvas, flow, null, w, h)
-        for (s in flow.snapshots) {
-            val cx = (s.tx + s.tw / 2f) * w; val cy = (s.ty + s.th / 2f) * h
-            for (rp in s.rels) {
-                val x = cx + rp.dx; val y = cy + rp.dy
-                canvas.drawLine(x, y, cx, cy, linkHalo)
-                canvas.drawLine(x, y, cx, cy, link)
-                val nm = rp.name.takeIf { it.isNotBlank() } ?: rp.id
-                art.drawAnchorMarker(canvas, x, y, nm, false, h)
+        // 仅在非运行态（初始静态总览）绘制流程中实际涉及到的组件；运行时无操作保持屏幕干净
+        if (!svc.isRunningFlow()) {
+            for (ov in usage.funcOverlays) {
+                drawOverviewScope(canvas, ov.flow, ov.usage, w, h)
             }
+            drawOverviewScope(canvas, flow, usage, w, h)
         }
         val now = SystemClock.uptimeMillis()
         val tapList: List<TapFlash>
+        val dragList: List<DragAnim>
         val locList: List<LocateFlash>
+        var needNextFrame = false
         synchronized(lock) {
-            taps.removeAll { now - it.at >= 100L }
-            locates.removeAll { now - it.at >= 100L }
+            taps.removeAll { now - it.at >= FLASH_MS }
+            drags.removeAll { now - it.startAt >= it.totalDur + FLASH_MS }
+            locates.removeAll { now - it.at >= FLASH_MS }
             tapList = taps.toList()
+            dragList = drags.toList()
             locList = locates.toList()
-        }
-        for (t in tapList) {
-            canvas.drawCircle(t.x, t.y, 17f * dp, tapFill)
-            canvas.drawCircle(t.x, t.y, 17f * dp, tapHalo)
-            canvas.drawCircle(t.x, t.y, 17f * dp, tapStroke)
-            canvas.drawCircle(t.x, t.y, 3.2f * dp, tapDot)
+            if (dragList.isNotEmpty()) needNextFrame = true
         }
         for (e in locList) {
+            if (e.roiR > e.roiL && e.roiB > e.roiT) {
+                canvas.drawRect(e.roiL, e.roiT, e.roiR, e.roiB, if (e.found) roiSearchBox else missBox)
+            }
             if (e.found) {
                 canvas.drawRect(e.l, e.t, e.r, e.b, foundHalo)
                 canvas.drawRect(e.l, e.t, e.r, e.b, foundBox)
@@ -2631,7 +3210,32 @@ class LayoutPreviewView(private val svc: ClickFlowService, private val flow: Flo
                 canvas.drawLine(e.l - arm, e.t + arm, e.l + arm, e.t - arm, xStroke)
             }
         }
+        for (d in dragList) {
+            dragPath.rewind()
+            dragPath.moveTo(d.points[0].first, d.points[0].second)
+            for (i in 1 until d.points.size) {
+                dragPath.lineTo(d.points[i].first, d.points[i].second)
+            }
+            canvas.drawPath(dragPath, dragTrailHalo)
+            canvas.drawPath(dragPath, dragTrailLine)
+            val cur = interpolateDragPoint(d, now - d.startAt)
+            canvas.drawCircle(cur.first, cur.second, 13f * dp, tapHalo)
+            canvas.drawCircle(cur.first, cur.second, 13f * dp, dragDotFill)
+            canvas.drawCircle(cur.first, cur.second, 13f * dp, dragDotStroke)
+            canvas.drawCircle(cur.first, cur.second, 2.8f * dp, tapDot)
+        }
+        for (t in tapList) {
+            val fillP = if (t.isRel) tapYellowFill else tapBlueFill
+            val strokeP = if (t.isRel) tapYellowStroke else tapBlueStroke
+            canvas.drawCircle(t.x, t.y, 16f * dp, fillP)
+            canvas.drawCircle(t.x, t.y, 16f * dp, tapHalo)
+            canvas.drawCircle(t.x, t.y, 16f * dp, strokeP)
+            canvas.drawCircle(t.x, t.y, 3.0f * dp, tapDot)
+        }
         canvas.restore()
+        if (needNextFrame) {
+            postInvalidateOnAnimation()
+        }
     }
 
     private fun addRect(out: MutableList<Rect>, l: Float, t: Float, r: Float, b: Float) {
@@ -2642,52 +3246,90 @@ class LayoutPreviewView(private val svc: ClickFlowService, private val flow: Flo
         if (ri > li && bi > ti) out.add(Rect(li, ti, ri, bi))
     }
 
-    /** 预览层上会被截进屏幕的标记/特效矩形（模板查找时剔除这些像素） */
-    fun maskedRects(): List<Rect> {
-        val (sw, sh) = svc.displaySize()
-        val w = sw.toFloat(); val h = sh.toFloat()
-        val out = ArrayList<Rect>()
-        for (p in flow.points) {
-            val cx = p.x * w; val cy = p.y * h
-            addRect(out, cx - 18f * dp, cy - 18f * dp, cx + 18f * dp, cy + 18f * dp)
-            val nm = p.name.takeIf { it.isNotBlank() } ?: p.id
-            val half = (nm.length.coerceAtLeast(1) * 6.5f + 6f) * dp
-            addRect(out, cx - half, cy + 10f * dp, cx + half, cy + 34f * dp)
+    private fun addLineSampleRects(out: MutableList<Rect>, x1: Float, y1: Float, x2: Float, y2: Float, halfPadPx: Float) {
+        val dx = x2 - x1; val dy = y2 - y1
+        val len = Math.hypot(dx.toDouble(), dy.toDouble()).toFloat()
+        val steps = (len / (12f * dp)).toInt().coerceAtLeast(1)
+        for (i in 0..steps) {
+            val f = i.toFloat() / steps
+            val px = x1 + dx * f; val py = y1 + dy * f
+            addRect(out, px - halfPadPx, py - halfPadPx, px + halfPadPx, py + halfPadPx)
         }
-        for (s in flow.snapshots) {
+    }
+
+    private fun addScopeMaskedRects(out: MutableList<Rect>, src: Flow, u: CardRules.FlowUsage, w: Float, h: Float) {
+        for (p in src.points) {
+            if (p.id !in u.absPointIds) continue
+            val cx = p.x * w; val cy = p.y * h
+            addRect(out, cx - 12f * dp, cy - 12f * dp, cx + 12f * dp, cy + 12f * dp)
+            val nm = p.name.takeIf { it.isNotBlank() } ?: p.id
+            if (art.compactCenterLabel(nm) == null) {
+                val half = (nm.length.coerceAtLeast(1) * 5.2f + 5f) * dp
+                addRect(out, cx - half, cy + 7f * dp, cx + half, cy + 25f * dp)
+            }
+        }
+        for (edge in u.dragEdges) {
+            val pts = edge.ptRefs.mapNotNull { resolveRefPx(src, it, w, h) }
+            for (i in 0 until pts.size - 1) {
+                addLineSampleRects(out, pts[i].first, pts[i].second, pts[i + 1].first, pts[i + 1].second, 3f * dp)
+            }
+        }
+        for (rp in src.recordedPaths) {
+            if (rp.id !in u.recPathIds || rp.samples.size < 2) continue
+            for (i in 0 until rp.samples.size - 1) {
+                val a = rp.samples[i]; val b = rp.samples[i + 1]
+                addLineSampleRects(out, a.x * w, a.y * h, b.x * w, b.y * h, 4f * dp)
+            }
+            val s0 = rp.samples[0]
+            addRect(out, s0.x * w - 45f * dp, (s0.y * h - 22f * dp).coerceAtLeast(4f * dp), s0.x * w + 45f * dp, s0.y * h)
+        }
+        for (s in src.snapshots) {
+            if (s.id !in u.snapIds) continue
             val l = s.tx * w; val t = s.ty * h
             val r = l + s.tw * w; val b = t + s.th * h
-            val th = 4f * dp
+            val th = 3.5f * dp
             addRect(out, l - 2f * dp, t - 2f * dp, r + 2f * dp, t + th)
             addRect(out, l - 2f * dp, b - th, r + 2f * dp, b + 2f * dp)
             addRect(out, l - 2f * dp, t - 2f * dp, l + th, b + 2f * dp)
             addRect(out, r - th, t - 2f * dp, r + 2f * dp, b + 2f * dp)
             val cx = (l + r) / 2f; val cy = (t + b) / 2f
-            addRect(out, cx - 10f * dp, cy - 10f * dp, cx + 10f * dp, cy + 10f * dp)
-            val acx = (s.tx + s.tw / 2f) * w; val acy = (s.ty + s.th / 2f) * h
+            addRect(out, cx - 7f * dp, cy - 7f * dp, cx + 7f * dp, cy + 7f * dp)
+            val nm = s.name.takeIf { it.isNotBlank() } ?: s.id
+            val sHalf = (nm.length.coerceAtLeast(1) * 5.2f + 6f) * dp
+            addRect(out, cx - sHalf, (t - 18f * dp).coerceAtLeast(2f * dp), cx + sHalf, t)
             for (rp in s.rels) {
-                val x = acx + rp.dx; val y = acy + rp.dy
-                addRect(out, x - 23f * dp, y - 23f * dp, x + 23f * dp, y + 23f * dp)
-                val nm = rp.name.takeIf { it.isNotBlank() } ?: rp.id
-                val half = (nm.length.coerceAtLeast(1) * 6.5f + 6f) * dp
-                addRect(out, x - half, y + 10f * dp, x + half, y + 34f * dp)
-                val dx = acx - x; val dy = acy - y
-                val len = Math.hypot(dx.toDouble(), dy.toDouble()).toFloat()
-                if (len > 1f) {
-                    val steps = (len / (12f * dp)).toInt().coerceAtLeast(1)
-                    for (i in 0..steps) {
-                        val f = i.toFloat() / steps
-                        val px = x + dx * f; val py = y + dy * f
-                        addRect(out, px - 3f * dp, py - 3f * dp, px + 3f * dp, py + 3f * dp)
-                    }
+                if ((s.id to rp.id) !in u.relKeys) continue
+                val x = cx + rp.dx; val y = cy + rp.dy
+                addRect(out, x - 13f * dp, y - 13f * dp, x + 13f * dp, y + 13f * dp)
+                val rnm = rp.name.takeIf { it.isNotBlank() } ?: rp.id
+                if (art.compactCenterLabel(rnm) == null) {
+                    val half = (rnm.length.coerceAtLeast(1) * 5.2f + 5f) * dp
+                    addRect(out, x - half, y + 7f * dp, x + half, y + 25f * dp)
                 }
+                addLineSampleRects(out, x, y, cx, cy, 2.5f * dp)
             }
+        }
+    }
+
+    /** 预览层上会被截进屏幕的标记/特效矩形（模板查找时剔除这些像素） */
+    fun maskedRects(): List<Rect> {
+        val (sw, sh) = svc.displaySize()
+        val w = sw.toFloat(); val h = sh.toFloat()
+        val out = ArrayList<Rect>()
+        if (!svc.isRunningFlow()) {
+            for (ov in usage.funcOverlays) addScopeMaskedRects(out, ov.flow, ov.usage, w, h)
+            addScopeMaskedRects(out, flow, usage, w, h)
         }
         val now = SystemClock.uptimeMillis()
         synchronized(lock) {
-            taps.removeAll { now - it.at >= 100L }
-            for (t in taps) addRect(out, t.x - 18f * dp, t.y - 18f * dp, t.x + 18f * dp, t.y + 18f * dp)
-            locates.removeAll { now - it.at >= 100L }
+            taps.removeAll { now - it.at >= FLASH_MS }
+            for (t in taps) addRect(out, t.x - 19f * dp, t.y - 19f * dp, t.x + 19f * dp, t.y + 19f * dp)
+            drags.removeAll { now - it.startAt >= it.totalDur + FLASH_MS }
+            for (d in drags) {
+                val cur = interpolateDragPoint(d, now - d.startAt)
+                addRect(out, cur.first - 16f * dp, cur.second - 16f * dp, cur.first + 16f * dp, cur.second + 16f * dp)
+            }
+            locates.removeAll { now - it.at >= FLASH_MS }
             for (e in locates) {
                 if (e.found) {
                     val th = 4f * dp
@@ -2704,7 +3346,7 @@ class LayoutPreviewView(private val svc: ClickFlowService, private val flow: Flo
     }
 }
 
-/** 全屏透明画布：拖动坐标点 / 调整临时采样框 / 快照可视化编辑 */
+/** 全屏透明画布：总览底图 + 未入流程组件豪华高亮 + 拖动/双击/删除坐标点与录轨曲线 + 采样/快照可视化编辑 */
 class EditLayerView(
     private val svc: ClickFlowService,
     private val overlay: EditOverlay
@@ -2712,16 +3354,22 @@ class EditLayerView(
 
     var selectedPointId: String? = null
     var selectedRelId: String? = null
+    var selectedPathId: String? = null
     private val dp = resources.displayMetrics.density
-    private var mode = 0        // 0无 1移采样框 2缩采样框 3拖坐标点 4移检测框 5缩检测框 6拖相对锚点
+    private var mode = 0        // 0无 1移采样框 2缩采样框 3拖坐标点 4移检测框 5缩检测框 6拖相对锚点 7拖录轨曲线
     private var downX = 0f
     private var downY = 0f
     private var sL0 = 0f; private var sT0 = 0f; private var sR0 = 0f; private var sB0 = 0f
     private var pX0 = 0f; private var pY0 = 0f
     private var rL0 = 0f; private var rT0 = 0f; private var rR0 = 0f; private var rB0 = 0f
     private var relDownX = 0f; private var relDownY = 0f
+    private var pathSamples0: List<Pair<Float, Float>> = emptyList()
     private var pointWasSelected = false
     private var relWasSelected = false
+    private var pathWasSelected = false
+    private var lastTappedPathId: String? = null
+    private var lastPathTapAt = 0L
+    private val doubleTapTimeoutMs = ViewConfiguration.getDoubleTapTimeout().toLong().coerceAtLeast(250L)
     private var moved = false
     private var fwdTracking = false
     private var downTime = 0L
@@ -2731,30 +3379,10 @@ class EditLayerView(
     private var fwdClearedSelection = false
     private val fwdSamples = ArrayList<ClickFlowService.TouchSample>(64)
     private val fwdDrawPath = Path()
-    private val fwdTrailHalo = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.STROKE
-        color = 0xAA0B1118.toInt()
-        strokeWidth = 4.6f * dp
-        strokeCap = Paint.Cap.ROUND
-        strokeJoin = Paint.Join.ROUND
-    }
-    private val fwdTrailLine = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.STROKE
-        color = 0xD860A5FA.toInt()
-        strokeWidth = 2.4f * dp
-        strokeCap = Paint.Cap.ROUND
-        strokeJoin = Paint.Join.ROUND
-        pathEffect = DashPathEffect(floatArrayOf(6f * dp, 4f * dp), 0f)
-    }
-    private val fwdDotHalo = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+    private val recDotHalo = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
         color = 0xBB0B1118.toInt()
     }
-    private val fwdDotFill = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.FILL
-        color = 0xEE3B82F6.toInt()
-    }
-    private val recDrawPath = Path()
     private val recTrailHalo = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
         color = 0xCC064E3B.toInt()
@@ -2828,18 +3456,6 @@ class EditLayerView(
         strokeWidth = 1.7f * dp
         strokeCap = Paint.Cap.ROUND
     }
-    private val linkHalo = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.STROKE
-        color = 0xCC0B1118.toInt()
-        strokeWidth = 3f * dp
-        strokeCap = Paint.Cap.ROUND
-    }
-    private val linkPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.STROKE
-        color = 0xFFFACC15.toInt()
-        strokeWidth = 1.5f * dp
-        strokeCap = Paint.Cap.ROUND
-    }
     private val roiHalo = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
         color = 0xDD0B1118.toInt()
@@ -2856,6 +3472,84 @@ class EditLayerView(
     private fun dist(x: Float, y: Float, px: Float, py: Float): Float =
         Math.hypot((x - px).toDouble(), (y - py).toDouble()).toFloat()
 
+    private fun pointToSegDist(px: Float, py: Float, ax: Float, ay: Float, bx: Float, by: Float): Float {
+        val dx = bx - ax
+        val dy = by - ay
+        val lenSq = dx * dx + dy * dy
+        if (lenSq <= 1e-4f) return dist(px, py, ax, ay)
+        val t = (((px - ax) * dx + (py - ay) * dy) / lenSq).coerceIn(0f, 1f)
+        return dist(px, py, ax + t * dx, ay + t * dy)
+    }
+
+    internal fun hitRecordedPath(x: Float, y: Float, w: Float, h: Float): RecordedPath? {
+        val maxDist = 24f * dp
+        var best: RecordedPath? = null
+        var bestDist = maxDist
+        val paths = overlay.flow.recordedPaths
+        for (i in paths.indices.reversed()) {
+            val rp = paths[i]
+            val samples = rp.samples
+            if (samples.size < 2) continue
+            var minD = Float.MAX_VALUE
+            for (k in 0 until samples.size - 1) {
+                val a = samples[k]
+                val b = samples[k + 1]
+                val d = pointToSegDist(x, y, a.x * w, a.y * h, b.x * w, b.y * h)
+                if (d < minD) minD = d
+            }
+            if (minD <= bestDist) {
+                bestDist = minD
+                best = rp
+            }
+        }
+        return best
+    }
+
+    private fun refPxFrom(src: Flow, ref: String, w: Float, h: Float): Pair<Float, Float>? {
+        PointRefs.parseAbs(ref)?.let { id ->
+            val p = src.points.firstOrNull { it.id == id } ?: return null
+            return p.x * w to p.y * h
+        }
+        val rel = PointRefs.parseRel(ref) ?: return null
+        val owner = src.snapshots.firstOrNull { it.id == rel.first } ?: return null
+        val rp = owner.rel(rel.second) ?: return null
+        return ((owner.tx + owner.tw / 2f) * w + rp.dx) to ((owner.ty + owner.th / 2f) * h + rp.dy)
+    }
+
+    private fun drawFuncBaseOverview(canvas: Canvas, ov: CardRules.FuncOverview, w: Float, h: Float) {
+        val src = ov.flow
+        val u = ov.usage
+        for (s in src.snapshots) {
+            if (s.id !in u.snapIds) continue
+            art.drawSnapshotFrame(canvas, s, w, h, rich = false)
+        }
+        for (edge in u.dragEdges) {
+            val pts = edge.ptRefs.mapNotNull { refPxFrom(src, it, w, h) }
+            if (pts.size >= 2) art.drawDragEdge(canvas, pts, rich = false)
+        }
+        for (rp in src.recordedPaths) {
+            if (rp.id in u.recPathIds) {
+                art.drawCurvePath(canvas, rp, w, h, sel = false, rich = false)
+            }
+        }
+        for (p in src.points) {
+            if (p.id in u.absPointIds) {
+                art.drawPoint(canvas, p, sel = false, rich = false, w = w, h = h)
+            }
+        }
+        for (s in src.snapshots) {
+            if (s.id !in u.snapIds) continue
+            val cx = (s.tx + s.tw / 2f) * w; val cy = (s.ty + s.th / 2f) * h
+            for (rp in s.rels) {
+                if ((s.id to rp.id) !in u.relKeys) continue
+                val x = cx + rp.dx; val y = cy + rp.dy
+                art.drawLinkLine(canvas, x, y, cx, cy, rich = false)
+                val nm = rp.name.takeIf { it.isNotBlank() } ?: rp.id
+                art.drawAnchorMarker(canvas, x, y, nm, sel = false, h = h, rich = false)
+            }
+        }
+    }
+
     override fun onDraw(canvas: Canvas) {
         getLocationOnScreen(loc)
         val (sw, sh) = svc.displaySize()
@@ -2863,9 +3557,59 @@ class EditLayerView(
         canvas.save()
         canvas.translate(-loc[0].toFloat(), -loc[1].toFloat())
         val snap = overlay.previewSnapshot()
+        val usage = overlay.flowUsage()
+
+        // 1. 底图：引用 func 的轻量总览元素
+        for (ov in usage.funcOverlays) {
+            drawFuncBaseOverview(canvas, ov, w, h)
+        }
+
+        // 2. 当前流程快照：已入流程用轻量底图（同时绘出其已入流程的相对锚点），未入流程升级为豪华高亮样式
+        for (s in overlay.flow.snapshots) {
+            if (snap != null && s.id == snap.id) continue
+            val inFlow = s.id in usage.snapIds
+            art.drawSnapshotFrame(canvas, s, w, h, rich = !inFlow)
+            val cx = (s.tx + s.tw / 2f) * w; val cy = (s.ty + s.th / 2f) * h
+            for (rp in s.rels) {
+                if ((s.id to rp.id) !in usage.relKeys) continue
+                val x = cx + rp.dx; val y = cy + rp.dy
+                art.drawLinkLine(canvas, x, y, cx, cy, rich = false)
+                val nm = rp.name.takeIf { it.isNotBlank() } ?: rp.id
+                art.drawAnchorMarker(canvas, x, y, nm, sel = false, h = h, rich = false)
+            }
+        }
+
+        // 3. 底图：流程图中已连线的普通拖动矢线
+        for (edge in usage.dragEdges) {
+            val pts = edge.ptRefs.mapNotNull { refPx(it, w, h) }
+            if (pts.size >= 2) art.drawDragEdge(canvas, pts, rich = false)
+        }
+
+        // 4. 当前正在可视化编辑的快照本体与检测框
         if (snap != null) drawSnapshotPreview(canvas, snap, w, h)
-        art.drawAll(canvas, overlay.flow, selectedPointId, w, h)
-        if (snap != null) drawRelAnchors(canvas, snap, w, h)
+
+        // 5. 所有当前页面普通点：已入流程且未选中 → 轻量底图；未入流程或当前选中 → 豪华高亮
+        for (p in overlay.flow.points) {
+            val inFlow = p.id in usage.absPointIds
+            val sel = p.id == selectedPointId
+            art.drawPoint(canvas, p, sel = sel, rich = !inFlow || sel, w = w, h = h)
+        }
+
+        // 6. 当前可视化快照下的相对瞄准点：已入流程且未选中 → 轻量底图；未入流程或选中 → 豪华高亮
+        if (snap != null) drawRelAnchors(canvas, snap, usage, w, h)
+
+        // 7. 所有当前页面已保存录轨曲线（总览底图用轻量，未入流程/选中/置顶预览用豪华，均可直接拖动/双击/删除）
+        for (rp in overlay.flow.recordedPaths) {
+            val inFlow = rp.id in usage.recPathIds
+            val sel = rp.id == selectedPathId
+            val isPrev = rp.id == overlay.previewPathId
+            art.drawCurvePath(canvas, rp, w, h, sel = sel, rich = !inFlow || sel || isPrev)
+        }
+        overlay.pendingRecordedPath?.let { rp ->
+            art.drawCurvePath(canvas, rp, w, h, sel = false, rich = true)
+        }
+
+        // 8. 正在采样中的橙色取景框
         if (overlay.tempSampleActive) {
             val r = overlay.sampleRect
             val l = r.left * w; val t = r.top * h; val rr = r.right * w; val b = r.bottom * h
@@ -2881,49 +3625,23 @@ class EditLayerView(
                 0xCCFB923C.toInt()
             )
         }
-        overlay.activePreviewPath()?.let { rp -> drawRecordedPath(canvas, rp, w, h) }
-        if (fwdTracking && fwdMoved && fwdSamples.size >= 2) {
+
+        // 9. 录轨按住拖动过程中的实时轨迹
+        if (overlay.recordPathMode && fwdTracking && fwdMoved && fwdSamples.size >= 2) {
             fwdDrawPath.rewind()
             fwdDrawPath.moveTo(fwdSamples[0].x, fwdSamples[0].y)
             for (k in 1 until fwdSamples.size) {
                 fwdDrawPath.lineTo(fwdSamples[k].x, fwdSamples[k].y)
             }
-            val isRec = overlay.recordPathMode
-            canvas.drawPath(fwdDrawPath, if (isRec) recTrailHalo else fwdTrailHalo)
-            canvas.drawPath(fwdDrawPath, if (isRec) recTrailLine else fwdTrailLine)
+            canvas.drawPath(fwdDrawPath, recTrailHalo)
+            canvas.drawPath(fwdDrawPath, recTrailLine)
             val tail = fwdSamples.last()
-            canvas.drawCircle(fwdSamples[0].x, fwdSamples[0].y, (if (isRec) 7f else 6f) * dp, fwdDotHalo)
-            canvas.drawCircle(fwdSamples[0].x, fwdSamples[0].y, (if (isRec) 5f else 4f) * dp, if (isRec) recStartFill else fwdDotFill)
-            canvas.drawCircle(tail.x, tail.y, 10f * dp, fwdDotHalo)
-            canvas.drawCircle(tail.x, tail.y, 7.5f * dp, if (isRec) recEndFill else fwdDotFill)
+            canvas.drawCircle(fwdSamples[0].x, fwdSamples[0].y, 7f * dp, recDotHalo)
+            canvas.drawCircle(fwdSamples[0].x, fwdSamples[0].y, 5f * dp, recStartFill)
+            canvas.drawCircle(tail.x, tail.y, 10f * dp, recDotHalo)
+            canvas.drawCircle(tail.x, tail.y, 7.5f * dp, recEndFill)
         }
         canvas.restore()
-    }
-
-    private fun drawRecordedPath(c: Canvas, rp: RecordedPath, w: Float, h: Float) {
-        if (rp.samples.size < 2) return
-        recDrawPath.rewind()
-        val s0 = rp.samples[0]
-        recDrawPath.moveTo(s0.x * w, s0.y * h)
-        for (i in 1 until rp.samples.size) {
-            val s = rp.samples[i]
-            recDrawPath.lineTo(s.x * w, s.y * h)
-        }
-        c.drawPath(recDrawPath, recTrailHalo)
-        c.drawPath(recDrawPath, recTrailLine)
-        val end = rp.samples.last()
-        c.drawCircle(s0.x * w, s0.y * h, 7f * dp, fwdDotHalo)
-        c.drawCircle(s0.x * w, s0.y * h, 5f * dp, recStartFill)
-        c.drawCircle(end.x * w, end.y * h, 10f * dp, fwdDotHalo)
-        c.drawCircle(end.x * w, end.y * h, 7.5f * dp, recEndFill)
-        val label = if (rp.id.isBlank()) "待保存 · ${rp.totalDurationMs()}ms" else "${rp.name} · ${rp.totalDurationMs()}ms"
-        art.drawLabel(
-            c, label,
-            (s0.x * w).coerceIn(56f * dp, (w - 56f * dp).coerceAtLeast(56f * dp)),
-            (s0.y * h - 18f * dp).coerceAtLeast(24f * dp),
-            10.5f,
-            0xEE10B981.toInt()
-        )
     }
 
     /** 快照可视化：双层对比虚线模板框 + 利落蓝色折角检测范围框 */
@@ -2954,17 +3672,20 @@ class EditLayerView(
         }
     }
 
-    /** 相对锚点：带暗晕黄连线 + 高对比橙色瞄准镜（短名直接居中画在圈内） */
-    private fun drawRelAnchors(c: Canvas, snap: Snapshot, w: Float, h: Float) {
+    /** 相对锚点：未入流程/选中用豪华瞄准镜，已入流程且未选中用轻量底图 */
+    private fun drawRelAnchors(c: Canvas, snap: Snapshot, usage: CardRules.FlowUsage, w: Float, h: Float) {
         val cx = (snap.tx + snap.tw / 2f) * w
         val cy = (snap.ty + snap.th / 2f) * h
         for (rp in snap.rels) {
-            c.drawLine(cx + rp.dx, cy + rp.dy, cx, cy, linkHalo)
-            c.drawLine(cx + rp.dx, cy + rp.dy, cx, cy, linkPaint)
+            val inFlow = (snap.id to rp.id) in usage.relKeys
+            val sel = rp.id == selectedRelId
+            art.drawLinkLine(c, cx + rp.dx, cy + rp.dy, cx, cy, rich = !inFlow || sel)
         }
         for (rp in snap.rels) {
+            val inFlow = (snap.id to rp.id) in usage.relKeys
+            val sel = rp.id == selectedRelId
             val nm = rp.name.takeIf { it.isNotBlank() } ?: rp.id
-            art.drawAnchorMarker(c, cx + rp.dx, cy + rp.dy, nm, rp.id == selectedRelId, h)
+            art.drawAnchorMarker(c, cx + rp.dx, cy + rp.dy, nm, sel, h, rich = !inFlow || sel)
         }
     }
 
@@ -2982,16 +3703,7 @@ class EditLayerView(
         return RectF(min(a.first, b.first), min(a.second, b.second), max(a.first, b.first), max(a.second, b.second))
     }
 
-    private fun refPx(ref: String, w: Float, h: Float): Pair<Float, Float>? {
-        PointRefs.parseAbs(ref)?.let { id ->
-            val p = overlay.flow.points.firstOrNull { it.id == id } ?: return null
-            return p.x * w to p.y * h
-        }
-        val rel = PointRefs.parseRel(ref) ?: return null
-        val owner = overlay.flow.snapshots.firstOrNull { it.id == rel.first } ?: return null
-        val rp = owner.rel(rel.second) ?: return null
-        return ((owner.tx + owner.tw / 2f) * w + rp.dx) to ((owner.ty + owner.th / 2f) * h + rp.dy)
-    }
+    private fun refPx(ref: String, w: Float, h: Float): Pair<Float, Float>? = refPxFrom(overlay.flow, ref, w, h)
 
     private data class SampleHit(val mode: Int, val corner: Int)
 
@@ -3042,12 +3754,19 @@ class EditLayerView(
                             return true
                         }
                     }
+                    val hitPath = hitRecordedPath(x, y, w, h)
+                    if (hitPath != null) {
+                        overlay.deleteRecordedPath(hitPath)
+                        return true
+                    }
                     return true
                 }
                 if (overlay.recordPathMode) {
-                    if (selectedPointId != null || selectedRelId != null) {
+                    if (overlay.replayingRecordedPath) return true
+                    if (selectedPointId != null || selectedRelId != null || selectedPathId != null) {
                         selectedPointId = null
                         selectedRelId = null
+                        selectedPathId = null
                         invalidate()
                     }
                     fwdTracking = true
@@ -3072,6 +3791,7 @@ class EditLayerView(
                         relWasSelected = hitRel.id == selectedRelId
                         selectedRelId = hitRel.id
                         selectedPointId = null
+                        selectedPathId = null
                         relDownX = hitRel.dx; relDownY = hitRel.dy
                         downX = x; downY = y
                         mode = 6
@@ -3091,6 +3811,7 @@ class EditLayerView(
                     pointWasSelected = hit.id == selectedPointId
                     selectedPointId = hit.id
                     selectedRelId = null
+                    selectedPathId = null
                     pX0 = hit.x; pY0 = hit.y
                     downX = x; downY = y
                     mode = 3
@@ -3124,10 +3845,29 @@ class EditLayerView(
                         return true
                     }
                 }
-                val hadSelection = selectedPointId != null || selectedRelId != null
+                // 命中录轨绿色曲线：首次点选高亮，再次点选或双击打开轨迹设置，按住可整体平移拖动
+                val hitPath = hitRecordedPath(x, y, w, h)
+                if (hitPath != null) {
+                    val nowTap = SystemClock.uptimeMillis()
+                    val isQuickDoubleTap = (hitPath.id == lastTappedPathId) && (nowTap - lastPathTapAt <= doubleTapTimeoutMs)
+                    pathWasSelected = (hitPath.id == selectedPathId) || isQuickDoubleTap
+                    lastTappedPathId = hitPath.id
+                    lastPathTapAt = nowTap
+                    selectedPathId = hitPath.id
+                    selectedPointId = null
+                    selectedRelId = null
+                    pathSamples0 = hitPath.samples.map { it.x to it.y }
+                    downX = x; downY = y
+                    mode = 7
+                    overlay.beginDragUndo()
+                    invalidate()
+                    return true
+                }
+                val hadSelection = selectedPointId != null || selectedRelId != null || selectedPathId != null
                 if (hadSelection) {
                     selectedPointId = null
                     selectedRelId = null
+                    selectedPathId = null
                     invalidate()
                 }
                 fwdTracking = true
@@ -3151,7 +3891,7 @@ class EditLayerView(
                         fwdSamples.add(ClickFlowService.TouchSample(x, y, now))
                         if (movedEnough) { lastX = x; lastY = y }
                     }
-                    if (fwdMoved) invalidate()
+                    if (overlay.recordPathMode && fwdMoved) invalidate()
                     return true
                 }
                 if (mode == 0) return true
@@ -3219,6 +3959,23 @@ class EditLayerView(
                         val cx = (snap.tx + snap.tw / 2f) * w; val cy = (snap.ty + snap.th / 2f) * h
                         rp.dx = clamp(relDownX + dxPx, -cx, w - cx)
                         rp.dy = clamp(relDownY + dyPx, -cy, h - cy)
+                    }
+                    7 -> {
+                        val rp = overlay.flow.recordedPaths.firstOrNull { it.id == selectedPathId } ?: return true
+                        if (pathSamples0.size != rp.samples.size || pathSamples0.isEmpty()) return true
+                        var minX = 1f; var maxX = 0f; var minY = 1f; var maxY = 0f
+                        for ((sx, sy) in pathSamples0) {
+                            if (sx < minX) minX = sx
+                            if (sx > maxX) maxX = sx
+                            if (sy < minY) minY = sy
+                            if (sy > maxY) maxY = sy
+                        }
+                        val ndx = clamp(dxPx / w, -minX, 1f - maxX)
+                        val ndy = clamp(dyPx / h, -minY, 1f - maxY)
+                        for (i in rp.samples.indices) {
+                            rp.samples[i].x = pathSamples0[i].first + ndx
+                            rp.samples[i].y = pathSamples0[i].second + ndy
+                        }
                     }
                 }
                 invalidate()
@@ -3289,6 +4046,21 @@ class EditLayerView(
                     } else {
                         overlay.cancelDragUndo()
                         if (snap != null && rp != null && relWasSelected && e.actionMasked == MotionEvent.ACTION_UP) overlay.openRelEditor(snap, rp)
+                    }
+                    mode = 0
+                    return true
+                }
+                if (mode == 7) {
+                    val rp = overlay.flow.recordedPaths.firstOrNull { it.id == selectedPathId }
+                    if (moved) {
+                        overlay.endDragUndo()
+                        overlay.scheduleSave()
+                    } else {
+                        overlay.cancelDragUndo()
+                        if (rp != null && pathWasSelected && e.actionMasked == MotionEvent.ACTION_UP) {
+                            lastTappedPathId = null
+                            overlay.openRecordedPathEditor(rp)
+                        }
                     }
                     mode = 0
                     return true

@@ -81,7 +81,7 @@ class ScratchActionIconView(
     private val strokeActive: Int
 ) : View(context) {
 
-    enum class Kind { CLOSE, DETACH }
+    enum class Kind { CLOSE, DETACH, JOIN }
 
     private var hovered = false
     private var pressedState = false
@@ -167,6 +167,17 @@ class ScratchActionIconView(
                 arrowPath.moveTo(cx + s * 0.15f, cy - s * 0.9f)
                 arrowPath.lineTo(cx + s * 0.9f, cy - s * 0.9f)
                 arrowPath.lineTo(cx + s * 0.9f, cy - s * 0.15f)
+                canvas.drawPath(arrowPath, iconPaint)
+            }
+            Kind.JOIN -> {
+                // 简洁「向上拼接/并入分支」图标：顶部横条 + 向上并入箭头
+                val s = 4.8f * dp
+                canvas.drawLine(cx - s * 0.85f, cy - s * 0.8f, cx + s * 0.85f, cy - s * 0.8f, iconPaint)
+                canvas.drawLine(cx, cy + s * 0.9f, cx, cy - s * 0.2f, iconPaint)
+                arrowPath.reset()
+                arrowPath.moveTo(cx - s * 0.6f, cy + s * 0.25f)
+                arrowPath.lineTo(cx, cy - s * 0.35f)
+                arrowPath.lineTo(cx + s * 0.6f, cy + s * 0.25f)
                 canvas.drawPath(arrowPath, iconPaint)
             }
         }

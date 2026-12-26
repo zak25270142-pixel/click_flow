@@ -962,7 +962,11 @@ class ClickFlowFunctionalTest {
         assertTrue(texts.any { it.contains("瞄准点未在前文检测") })
         assertTrue(texts.contains("新建为 func"))
         assertTrue(texts.contains("完成"))
-        assertTrue(texts.contains("末尾区域 · 拖到此处追加"))
+        assertFalse(texts.contains("末尾区域 · 拖到此处追加"))
+        assertNull(findViewByTag(act.window.decorView, "bottom_drop_zone"))
+        val rootList = findViewByTag(act.window.decorView, "script_root_list")
+        assertNotNull(rootList)
+        assertTrue("Expected generous bottom padding on script list", rootList!!.paddingBottom >= (150 * act.resources.displayMetrics.density).toInt())
         assertTrue(countViewsOfType<ScratchBranchChainLayout>(act.window.decorView) >= 1)
         assertTrue(countViewsOfType<ScratchActionIconView>(act.window.decorView) >= 3)
         val detachBtn = findViewByTag(act.window.decorView, "detach_arm_btn")
@@ -1306,6 +1310,323 @@ class ClickFlowFunctionalTest {
         assertEquals(tx, multiHit!!.left)
         assertEquals(ty, multiHit.top)
         assertTrue(multiHit.conf >= 0.98f)
+    }
+
+    @Test
+    fun `cardRules promote upgrade join and removeTopArmPromoteNext work accurately`() {
+        // promoteToStandalone
+        assertEquals("if", CardRules.promoteToStandalone("elif"))
+        assertEquals("if", CardRules.promoteToStandalone("else"))
+        assertEquals("clickIf", CardRules.promoteToStandalone("elseClickIf"))
+        assertEquals("tap", CardRules.promoteToStandalone("elseClick"))
+        assertEquals("if", CardRules.promoteToStandalone("if"))
+        assertEquals("delay", CardRules.promoteToStandalone("delay"))
+
+        // upgradeToBranchTail
+        assertEquals("elif", CardRules.upgradeToBranchTail("if"))
+        assertEquals("elseClickIf", CardRules.upgradeToBranchTail("clickIf"))
+        assertEquals("elseClick", CardRules.upgradeToBranchTail("tap"))
+        assertEquals("elif", CardRules.upgradeToBranchTail("elif"))
+
+        // canJoinPreviousBranch & joinWithPreviousBranch
+        val pairIfIf = mutableListOf(Card(type = "if"), Card(type = "if"))
+        assertTrue(CardRules.canJoinPreviousBranch(pairIfIf, 1))
+        assertTrue(CardRules.joinWithPreviousBranch(pairIfIf, 1))
+        assertEquals("elif", pairIfIf[1].type)
+        assertFalse(pairIfIf[1].detached)
+
+        val pairIfClickIf = mutableListOf(Card(type = "if"), Card(type = "elif"), Card(type = "clickIf"))
+        assertTrue(CardRules.canJoinPreviousBranch(pairIfClickIf, 2))
+        assertTrue(CardRules.joinWithPreviousBranch(pairIfClickIf, 2))
+        assertEquals("elseClickIf", pairIfClickIf[2].type)
+        assertFalse(pairIfClickIf[2].detached)
+
+        val pairAfterElse = mutableListOf(Card(type = "if"), Card(type = "else"), Card(type = "if"))
+        assertFalse(CardRules.canJoinPreviousBranch(pairAfterElse, 2))
+        assertFalse(CardRules.joinWithPreviousBranch(pairAfterElse, 2))
+
+        val pairAfterTap = mutableListOf(Card(type = "tap"), Card(type = "clickIf"))
+        assertFalse(CardRules.canJoinPreviousBranch(pairAfterTap, 1))
+
+        val pairAfterDetached = mutableListOf(Card(type = "elif", detached = true), Card(type = "if"))
+        assertFalse(CardRules.canJoinPreviousBranch(pairAfterDetached, 1))
+
+        // removeTopArmPromoteNext: [if, elif, else] -> [if, else]
+        val ifElifElse = mutableListOf(Card(type = "if", snapId = "s1"), Card(type = "elif", snapId = "s2"), Card(type = "else"))
+        assertTrue(CardRules.removeTopArmPromoteNext(ifElifElse, 0))
+        assertEquals(listOf("if", "else"), ifElifElse.map { it.type })
+        assertEquals("s2", ifElifElse[0].snapId)
+        assertFalse(ifElifElse[0].detached)
+
+        // removeTopArmPromoteNext: [clickIf, elseClickIf] -> [clickIf]
+        val clickChain = mutableListOf(Card(type = "clickIf", snapId = "s1"), Card(type = "elseClickIf", snapId = "s2"))
+        assertTrue(CardRules.removeTopArmPromoteNext(clickChain, 0))
+        assertEquals(listOf("clickIf"), clickChain.map { it.type })
+        assertEquals("s2", clickChain[0].snapId)
+
+        // removeTopArmPromoteNext: [if, elseClick] -> [tap]
+        val ifElseClick = mutableListOf(Card(type = "if"), Card(type = "elseClick", ptA = PointRefs.abs("p1")))
+        assertTrue(CardRules.removeTopArmPromoteNext(ifElseClick, 0))
+        assertEquals(listOf("tap"), ifElseClick.map { it.type })
+    }
+
+    @Test
+    fun `programming activity shows join button on consecutive standalone if and detach on all arms`() {
+        val store = FlowStore(context())
+        val flow = Flow(
+            name = "分支拼接拆出UI",
+            points = mutableListOf(Point("p1", "点A", 0.3f, 0.3f)),
+            snapshots = mutableListOf(
+                Snapshot(id = "s1", name = "图1", file = "s1.png", rels = mutableListOf(RelPoint("r1", "瞄", 0f, 0f)))
+            ),
+            program = mutableListOf(
+                Card(type = "if", snapId = "s1"),
+                Card(type = "elif", snapId = "s1"),
+                Card(type = "else"),
+                Card(type = "clickIf", snapId = "s1", ptA = PointRefs.rel("s1", "r1")),
+                Card(type = "if", snapId = "s1")
+            )
+        )
+        store.save(flow)
+
+        val act = Robolectric.buildActivity(ProgrammingActivity::class.java).setup().get()
+        // Wait: after [if, elif, else], clickIf is NOT joinable; the final `if` directly below `clickIf` IS joinable.
+        val joinBtns = countViewsByTag(act.window.decorView, "join_branch_btn")
+        assertEquals("Expected join_branch_btn on `if` below `clickIf`", 1, joinBtns)
+
+        // All 3 arms of [if, elif, else] should render detach_arm_btn (including top `if`).
+        val detachBtns = countViewsByTag(act.window.decorView, "detach_arm_btn")
+        assertEquals("Expected detach_arm_btn on all 3 merged arms", 3, detachBtns)
+    }
+
+    @Test
+    fun `palette chip requires double tap and appends to outer script end instead of inside while`() {
+        val store = FlowStore(context())
+        val flow = Flow(
+            name = "双击末尾追加",
+            program = mutableListOf(Card(type = "while", maxRounds = 2))
+        )
+        store.save(flow)
+
+        val act = Robolectric.buildActivity(ProgrammingActivity::class.java).setup().get()
+        val delayChip = findViewByTag(act.window.decorView, "palette_chip_delay")
+        assertNotNull(delayChip)
+
+        fun tap(v: View) {
+            val t = android.os.SystemClock.uptimeMillis()
+            val down = android.view.MotionEvent.obtain(t, t, android.view.MotionEvent.ACTION_DOWN, 10f, 10f, 0)
+            val up = android.view.MotionEvent.obtain(t, t + 20, android.view.MotionEvent.ACTION_UP, 10f, 10f, 0)
+            v.dispatchTouchEvent(down)
+            v.dispatchTouchEvent(up)
+            down.recycle()
+            up.recycle()
+        }
+
+        // First tap alone must NOT insert
+        tap(delayChip!!)
+        val afterOne = store.load()
+        assertEquals(1, afterOne.program.size)
+        assertEquals(0, afterOne.program[0].body.size)
+
+        // Second quick tap appends to outer flow.program (NOT inside while.body)
+        tap(delayChip)
+        val afterTwo = store.load()
+        assertEquals(2, afterTwo.program.size)
+        assertEquals("while", afterTwo.program[0].type)
+        assertEquals("delay", afterTwo.program[1].type)
+        assertEquals(0, afterTwo.program[0].body.size)
+    }
+
+    @Test
+    fun `collectFlowUsage filters unreferenced elements and includes nested func and ROI bindings`() {
+        val fnFlow = Flow(
+            name = "子流程",
+            points = mutableListOf(
+                Point("fp1", "子用点", 0.2f, 0.2f),
+                Point("fp_unused", "子未用点", 0.9f, 0.9f)
+            ),
+            program = mutableListOf(Card(type = "tap", ptA = PointRefs.abs("fp1")))
+        )
+        val mainFlow = Flow(
+            name = "总览过滤",
+            points = mutableListOf(
+                Point("p_tap", "用点", 0.25f, 0.25f),
+                Point("p_roi", "框点", 0.30f, 0.40f),
+                Point("p_unused", "闲置点", 0.88f, 0.12f),
+                Point("p_dormant_b", "未开拖动B点", 0.77f, 0.77f)
+            ),
+            snapshots = mutableListOf(
+                Snapshot(
+                    id = "s_used",
+                    name = "主快照",
+                    roiBound = true,
+                    roiA = PointRefs.abs("p_roi"),
+                    roiB = PointRefs.abs("p_roi"),
+                    rels = mutableListOf(
+                        RelPoint("r_used", "主瞄", 10f, 0f),
+                        RelPoint("r_unused", "闲瞄", 40f, 40f)
+                    )
+                ),
+                Snapshot(id = "s_unused", name = "闲快照")
+            ),
+            recordedPaths = mutableListOf(
+                RecordedPath(
+                    id = "path_used",
+                    name = "用轨",
+                    samples = mutableListOf(PathSample(0.1f, 0.2f, 0), PathSample(0.4f, 0.2f, 120))
+                ),
+                RecordedPath(
+                    id = "path_unused",
+                    name = "闲轨",
+                    samples = mutableListOf(PathSample(0.1f, 0.8f, 0), PathSample(0.4f, 0.8f, 120))
+                )
+            ),
+            program = mutableListOf(
+                Card(
+                    type = "if",
+                    snapId = "s_used",
+                    body = mutableListOf(
+                        Card(type = "tap", ptA = PointRefs.abs("p_tap")),
+                        Card(type = "drag", recPathId = "path_used"),
+                        // dragMode == false -> ptB must NOT be marked as used
+                        Card(
+                            type = "clickIf",
+                            snapId = "s_used",
+                            ptA = PointRefs.rel("s_used", "r_used"),
+                            ptB = PointRefs.abs("p_dormant_b"),
+                            dragMode = false
+                        ),
+                        Card(type = "func", funcId = "fn1")
+                    )
+                )
+            )
+        )
+
+        val resolver: (String) -> Flow? = { fid ->
+            if (fid == "fn1") fnFlow else null
+        }
+        val usage = CardRules.collectFlowUsage(mainFlow, resolver)
+
+        assertEquals(setOf("s_used"), usage.snapIds)
+        assertEquals(setOf("p_tap", "p_roi"), usage.absPointIds)
+        assertEquals(setOf("s_used" to "r_used"), usage.relKeys)
+        assertEquals(setOf("path_used"), usage.recPathIds)
+        assertFalse("Unused point must be omitted", "p_unused" in usage.absPointIds)
+        assertFalse("Dormant clickIf ptB when dragMode=false must be omitted", "p_dormant_b" in usage.absPointIds)
+        assertEquals(1, usage.funcOverlays.size)
+        assertEquals("fn1", usage.funcOverlays[0].funcId)
+        assertEquals(setOf("fp1"), usage.funcOverlays[0].usage.absPointIds)
+        assertFalse("Unused func point must be omitted", "fp_unused" in usage.funcOverlays[0].usage.absPointIds)
+    }
+
+    @Test
+    fun `layoutPreviewView masks only in-flow overview items and editLayerView supports curve drag doubleTap and delete`() {
+        val ctx = context()
+        val svc = Robolectric.buildService(ClickFlowService::class.java).create().get()
+        val (swi, shi) = svc.displaySize()
+        val w = swi.toFloat()
+        val h = shi.toFloat()
+
+        val flow = Flow(
+            name = "画布曲线测试",
+            points = mutableListOf(
+                Point("p_used", "用", 0.20f, 0.20f),
+                Point("p_unused", "闲", 0.85f, 0.85f)
+            ),
+            recordedPaths = mutableListOf(
+                RecordedPath(
+                    id = "rp1",
+                    name = "曲线1",
+                    samples = mutableListOf(
+                        PathSample(0.20f, 0.50f, 0),
+                        PathSample(0.60f, 0.50f, 180)
+                    )
+                )
+            ),
+            program = mutableListOf(
+                Card(type = "tap", ptA = PointRefs.abs("p_used")),
+                Card(type = "drag", recPathId = "rp1")
+            )
+        )
+
+        // LayoutPreviewView maskedRects includes used point (0.20, 0.20) & curve (y=0.50), excludes unused (0.85, 0.85)
+        val preview = LayoutPreviewView(svc, flow)
+        val masked = preview.maskedRects()
+        assertTrue("Used point should appear in preview maskedRects", masked.any { it.contains((0.20f * w).toInt(), (0.20f * h).toInt()) })
+        assertTrue("Used recorded curve should appear in preview maskedRects", masked.any { it.contains((0.40f * w).toInt(), (0.50f * h).toInt()) })
+        assertFalse("Unused point must NOT appear in initial preview maskedRects", masked.any { it.contains((0.85f * w).toInt(), (0.85f * h).toInt()) })
+        val bmp = Bitmap.createBitmap(swi.coerceAtLeast(100), shi.coerceAtLeast(100), Bitmap.Config.ARGB_8888)
+        preview.draw(Canvas(bmp))
+
+        // EditLayerView interactions on recorded curve
+        val store = FlowStore(ctx)
+        val overlay = EditOverlay(svc, store)
+        overlay.flow = flow
+        val layer = overlay.createCanvas()
+        layer.layout(0, 0, swi, shi)
+        layer.draw(Canvas(bmp))
+
+        // 1. Hit-test finds curve around midpoint (0.40, 0.50) and misses far away
+        val hit = layer.hitRecordedPath(0.40f * w, 0.50f * h, w, h)
+        assertNotNull(hit)
+        assertEquals("rp1", hit!!.id)
+        assertNull(layer.hitRecordedPath(0.40f * w, 0.10f * h, w, h))
+
+        // 2. Drag curve from (0.40w, 0.50h) downward by 0.15h -> shifts both samples uniformly
+        fun ev(action: Int, x: Float, y: Float, t: Long) =
+            android.view.MotionEvent.obtain(t, t, action, x, y, 0)
+        val t0 = android.os.SystemClock.uptimeMillis()
+        val down = ev(android.view.MotionEvent.ACTION_DOWN, 0.40f * w, 0.50f * h, t0)
+        val move = ev(android.view.MotionEvent.ACTION_MOVE, 0.40f * w, 0.65f * h, t0 + 30)
+        val up = ev(android.view.MotionEvent.ACTION_UP, 0.40f * w, 0.65f * h, t0 + 60)
+        layer.onTouchEvent(down)
+        layer.onTouchEvent(move)
+        layer.onTouchEvent(up)
+        down.recycle(); move.recycle(); up.recycle()
+
+        val shifted = flow.recordedPaths[0]
+        assertEquals("rp1", layer.selectedPathId)
+        assertEquals(0.65f, shifted.samples[0].y, 0.01f)
+        assertEquals(0.65f, shifted.samples[1].y, 0.01f)
+
+        // 3. Second tap (when already selected) or double-tap opens recorded path editor
+        assertFalse(overlay.hasOpenInputDialog())
+        val t1 = android.os.SystemClock.uptimeMillis() + 100
+        val tapDown = ev(android.view.MotionEvent.ACTION_DOWN, 0.40f * w, shifted.samples[0].y * h, t1)
+        val tapUp = ev(android.view.MotionEvent.ACTION_UP, 0.40f * w, shifted.samples[0].y * h, t1 + 20)
+        layer.onTouchEvent(tapDown)
+        layer.onTouchEvent(tapUp)
+        tapDown.recycle(); tapUp.recycle()
+        assertTrue("Second tap / double tap on curve should open editor dialog", overlay.hasOpenInputDialog())
+        overlay.onSessionClosed()
+
+        // 4. Delete mode removes curve and cleans card reference
+        val layer2 = overlay.createCanvas()
+        overlay.flow = flow
+        overlay.deleteMode = true
+        val t2 = android.os.SystemClock.uptimeMillis() + 300
+        val delDown = ev(android.view.MotionEvent.ACTION_DOWN, 0.40f * w, shifted.samples[0].y * h, t2)
+        val delUp = ev(android.view.MotionEvent.ACTION_UP, 0.40f * w, shifted.samples[0].y * h, t2 + 20)
+        layer2.onTouchEvent(delDown)
+        layer2.onTouchEvent(delUp)
+        delDown.recycle(); delUp.recycle()
+
+        assertTrue("Recorded path should be removed in deleteMode", flow.recordedPaths.isEmpty())
+        assertEquals("", flow.program[1].recPathId)
+    }
+
+    private fun countViewsByTag(root: View, tag: String): Int {
+        var count = 0
+        val stack = ArrayDeque<View>()
+        stack.add(root)
+        while (stack.isNotEmpty()) {
+            val v = stack.removeLast()
+            if (v.tag == tag) count++
+            if (v is ViewGroup) {
+                for (i in 0 until v.childCount) stack.add(v.getChildAt(i))
+            }
+        }
+        return count
     }
 
     private inline fun <reified T : View> countViewsOfType(root: View): Int {
