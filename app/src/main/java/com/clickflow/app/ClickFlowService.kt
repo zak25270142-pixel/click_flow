@@ -50,6 +50,79 @@ class ClickFlowService : AccessibilityService() {
         @Volatile
         var instance: ClickFlowService? = null
             private set
+
+        internal fun analyzeForwardedGesture(
+            samples: List<TouchSample>,
+            moved: Boolean,
+            density: Float
+        ): ForwardedPlan? {
+            if (samples.isEmpty()) return null
+            val first = samples.first()
+            val last = samples.last()
+            val totalElapsed = (last.tMs - first.tMs).coerceAtLeast(1L)
+            if (!moved) {
+                val tapDur = if (totalElapsed >= 350L) {
+                    totalElapsed.coerceIn(350L, 1200L)
+                } else {
+                    totalElapsed.coerceIn(40L, 120L)
+                }
+                return ForwardedPlan.Tap(first.x, first.y, tapDur)
+            }
+
+            val pts = ArrayList<Pair<Float, Float>>(samples.size)
+            pts.add(first.x to first.y)
+            var totalLen = 0f
+            var prevX = first.x
+            var prevY = first.y
+            for (i in 1 until samples.size) {
+                val s = samples[i]
+                val seg = kotlin.math.hypot((s.x - prevX).toDouble(), (s.y - prevY).toDouble()).toFloat()
+                if (seg >= 1.5f || i == samples.lastIndex) {
+                    totalLen += seg
+                    pts.add(s.x to s.y)
+                    prevX = s.x
+                    prevY = s.y
+                }
+            }
+            if (totalLen < 2f) {
+                return ForwardedPlan.Tap(first.x, first.y, totalElapsed.coerceIn(40L, 120L))
+            }
+
+            val dp = density.coerceAtLeast(0.5f)
+            val settleRadiusPx = 5f * dp
+            var settledHold = false
+            for (i in (samples.lastIndex - 1) downTo 0) {
+                val s = samples[i]
+                val dEnd = kotlin.math.hypot((last.x - s.x).toDouble(), (last.y - s.y).toDouble()).toFloat()
+                if (dEnd > settleRadiusPx) {
+                    settledHold = (last.tMs - s.tMs) >= 60L
+                    break
+                }
+            }
+
+            val vTail = if (settledHold) {
+                0f
+            } else {
+                val tailStart = (last.tMs - 100L).coerceAtLeast(first.tMs)
+                var tailRef = first
+                for (i in samples.indices.reversed()) {
+                    tailRef = samples[i]
+                    if (samples[i].tMs <= tailStart) break
+                }
+                val tailDt = (last.tMs - tailRef.tMs).coerceAtLeast(16L)
+                val tailDist = kotlin.math.hypot((last.x - tailRef.x).toDouble(), (last.y - tailRef.y).toDouble()).toFloat()
+                tailDist * 1000f / tailDt
+            }
+
+            val flingThreshold = 180f * dp
+            return if (vTail >= flingThreshold) {
+                val dur = (totalLen / vTail * 1000f).toLong().coerceIn(90L, 380L)
+                ForwardedPlan.Fling(pts, dur)
+            } else {
+                val bodyDur = (totalLen / (2400f * dp) * 1000f).toLong().coerceIn(130L, 320L)
+                ForwardedPlan.ControlledDrag(pts, bodyDur, holdMs = 110L)
+            }
+        }
     }
 
     private var wm: WindowManager? = null
@@ -896,12 +969,56 @@ class ClickFlowService : AccessibilityService() {
         showBar()
     }
 
+    data class TouchSample(val x: Float, val y: Float, val tMs: Long)
+
+    sealed class ForwardedPlan {
+        data class Tap(val x: Float, val y: Float, val durationMs: Long) : ForwardedPlan()
+        data class ControlledDrag(
+            val points: List<Pair<Float, Float>>,
+            val sweepDurationMs: Long,
+            val holdMs: Long
+        ) : ForwardedPlan()
+        data class Fling(
+            val points: List<Pair<Float, Float>>,
+            val durationMs: Long
+        ) : ForwardedPlan()
+    }
+
     /**
-     * 编辑层空白处转发：用无障碍手势把同一起止点的点按/长按/滑动合成发送到底下应用。
-     * 画布窗本身盖在应用上方，所以注入期间先临时把画布窗设为不可触摸（否则手势会又落回自己画布），
-     * 手势完成/取消后恢复画布可触摸；若此时已退出编辑/隐藏则保持不可触摸。
+     * 编辑层空白处转发：按真实轨迹与抬手瞬时速度转发给底下应用。
+     * - 点按 / 长按：原位按住实际时长
+     * - 拖动停住（抬手前停稳或末段速度低）：快速滑完真实轨迹并在终点按住 110ms 再抬起，彻底消除长距离慢拖后的惯性飞滑
+     * - 甩动滑屏（抬手末段速度高）：按真实末段甩动速度一次发完，保留自然惯性滚动
      */
-    fun dispatchTouch(x1: Float, y1: Float, x2: Float, y2: Float, duration: Long) {
+    fun dispatchForwardedGesture(samples: List<TouchSample>, moved: Boolean) {
+        if (canvasView == null || samples.isEmpty()) return
+        val dp = resources.displayMetrics.density
+        when (val plan = analyzeForwardedGesture(samples, moved, dp)) {
+            null -> return
+            is ForwardedPlan.Tap -> dispatchTouch(plan.x, plan.y, plan.x, plan.y, plan.durationMs)
+            is ForwardedPlan.Fling -> {
+                dispatchStrokeChain(buildPath(plan.points), plan.durationMs, holdAtEnd = null)
+            }
+            is ForwardedPlan.ControlledDrag -> {
+                val end = plan.points.last()
+                val holdPath = Path().apply {
+                    moveTo(end.first, end.second)
+                    lineTo(end.first + 0.5f, end.second + 0.5f)
+                }
+                dispatchStrokeChain(buildPath(plan.points), plan.sweepDurationMs, holdAtEnd = holdPath)
+            }
+        }
+    }
+
+    private fun buildPath(points: List<Pair<Float, Float>>): Path = Path().apply {
+        val first = points.first()
+        moveTo(first.first, first.second)
+        for (i in 1 until points.size) {
+            lineTo(points[i].first, points[i].second)
+        }
+    }
+
+    private fun dispatchStrokeChain(bodyPath: Path, bodyDur: Long, holdAtEnd: Path?) {
         if (canvasView == null) return
         val token = ++injectToken
         injectBlocked = true
@@ -914,27 +1031,57 @@ class ClickFlowService : AccessibilityService() {
             injectBlocked = false
             applyCanvasTouch()
         }
-        uiHandler.postDelayed({ finish() }, duration.coerceIn(40L, 1500L) + 800L)
+        val holdDur = if (holdAtEnd != null) 110L else 0L
+        uiHandler.postDelayed({ finish() }, bodyDur + holdDur + 800L)
         try {
-            val dx = x2 - x1
-            val dy = y2 - y1
-            val path = Path().apply {
-                moveTo(x1, y1)
-                // 原地点击也需要一小段线段，否则部分系统不认零长度 stroke
-                if (dx * dx + dy * dy < 4f) lineTo(x1 + 0.5f, y1 + 0.5f) else lineTo(x2, y2)
-            }
-            val stroke = GestureDescription.StrokeDescription(path, 0L, duration.coerceIn(40L, 1500L))
-            dispatchGesture(
-                GestureDescription.Builder().addStroke(stroke).build(),
+            val willContinue = holdAtEnd != null
+            val s1 = GestureDescription.StrokeDescription(bodyPath, 0L, bodyDur, willContinue)
+            val dispatched = dispatchGesture(
+                GestureDescription.Builder().addStroke(s1).build(),
                 object : GestureResultCallback() {
-                    override fun onCompleted(gestureDescription: GestureDescription?) { uiHandler.post { finish() } }
-                    override fun onCancelled(gestureDescription: GestureDescription?) { uiHandler.post { finish() } }
+                    override fun onCompleted(gestureDescription: GestureDescription?) {
+                        uiHandler.post {
+                            if (token != injectToken || holdAtEnd == null) {
+                                finish()
+                                return@post
+                            }
+                            try {
+                                val s2 = s1.continueStroke(holdAtEnd, 0L, 110L, false)
+                                val ok2 = dispatchGesture(
+                                    GestureDescription.Builder().addStroke(s2).build(),
+                                    object : GestureResultCallback() {
+                                        override fun onCompleted(gd: GestureDescription?) { uiHandler.post { finish() } }
+                                        override fun onCancelled(gd: GestureDescription?) { uiHandler.post { finish() } }
+                                    },
+                                    null
+                                )
+                                if (!ok2) finish()
+                            } catch (_: Throwable) {
+                                finish()
+                            }
+                        }
+                    }
+
+                    override fun onCancelled(gestureDescription: GestureDescription?) {
+                        uiHandler.post { finish() }
+                    }
                 },
                 null
             )
+            if (!dispatched) finish()
         } catch (_: Throwable) {
             finish()
         }
+    }
+
+    fun dispatchTouch(x1: Float, y1: Float, x2: Float, y2: Float, duration: Long) {
+        val path = Path().apply {
+            moveTo(x1, y1)
+            val dx = x2 - x1
+            val dy = y2 - y1
+            if (dx * dx + dy * dy < 4f) lineTo(x1 + 0.5f, y1 + 0.5f) else lineTo(x2, y2)
+        }
+        dispatchStrokeChain(path, duration.coerceIn(40L, 1500L), holdAtEnd = null)
     }
 
     fun toastX(msg: String) = toast(msg)

@@ -8,7 +8,7 @@
 
 ```bash
 bash build-apk.sh          # 用 debug/toolchain 里的 JDK17 + Gradle 8.9 + SDK34
-bash tests/logic/run-test.sh   # 本地 JVM 逻辑测试（不连接手机）
+bash build-apk.sh testDebugUnitTest   # 本地 JVM + Robolectric 单元测试（不连接手机）
 # 产物：ClickFlow-debug.apk / dist/ClickFlow-debug.apk
 ```
 

@@ -103,6 +103,8 @@ class ProgrammingActivity : AppCompatActivity() {
         "elif" -> BlockTheme(COL_BRANCH, 0xFFC2410C.toInt(), 0xFF7C2D12.toInt(), "elif")
         "else" -> BlockTheme(COL_BRANCH, 0xFFC2410C.toInt(), 0xFF7C2D12.toInt(), "else")
         "clickIf" -> BlockTheme(COL_BRANCH, 0xFFC2410C.toInt(), 0xFF7C2D12.toInt(), "click if")
+        "elseClickIf" -> BlockTheme(COL_BRANCH, 0xFFC2410C.toInt(), 0xFF7C2D12.toInt(), "else click if")
+        "elseClick" -> BlockTheme(COL_BRANCH, 0xFFC2410C.toInt(), 0xFF7C2D12.toInt(), "else click")
         "delayUntil" -> BlockTheme(COL_UNTIL, 0xFF115E59.toInt(), 0xFF115E59.toInt(), "delayUntil")
         "while" -> BlockTheme(COL_WHILE, 0xFF5B21B6.toInt(), 0xFF4C1D95.toInt(), "while")
         "multiTap" -> BlockTheme(COL_WHILE, 0xFF5B21B6.toInt(), 0xFF4C1D95.toInt(), "连点")
@@ -245,7 +247,7 @@ class ProgrammingActivity : AppCompatActivity() {
         "delay" -> COL_DELAY
         "tap" -> COL_TAP
         "drag", "path" -> COL_DRAG
-        "if", "elif", "else", "clickIf" -> COL_BRANCH
+        "if", "elif", "else", "clickIf", "elseClickIf", "elseClick" -> COL_BRANCH
         "delayUntil" -> COL_UNTIL
         "while", "multiTap" -> COL_WHILE
         "func" -> COL_FUNC
@@ -257,26 +259,14 @@ class ProgrammingActivity : AppCompatActivity() {
     private fun isContainer(type: String): Boolean =
         type == "if" || type == "elif" || type == "else" || type == "while"
 
-    private fun isBranchHead(type: String) = type == "if" || type == "elif"
-    private fun isBranchTail(type: String) = type == "elif" || type == "else"
+    private fun isBranchStarter(type: String) = CardRules.isBranchStarter(type)
+    private fun isBranchMiddle(type: String) = CardRules.isBranchMiddle(type)
+    private fun isBranchEnd(type: String) = CardRules.isBranchEnd(type)
+    private fun isBranchHead(type: String) = CardRules.isBranchHead(type)
+    private fun isBranchTail(type: String) = CardRules.isBranchTail(type)
 
-    /** 返回从 if 开始的连续分支链 [start, endExclusive) */
-    private fun branchChainEnd(list: List<Card>, start: Int): Int {
-        if (start !in list.indices || list[start].type != "if") return start + 1
-        var j = start + 1
-        while (j < list.size) {
-            val t = list[j].type
-            if (t == "elif") {
-                j++
-            } else if (t == "else") {
-                j++
-                break
-            } else {
-                break
-            }
-        }
-        return j
-    }
+    /** 返回从分支头（if / clickIf）开始的连续分支链 [start, endExclusive) */
+    private fun branchChainEnd(list: List<Card>, start: Int): Int = CardRules.chainEnd(list, start)
 
     // ---------------- 页面构建 ----------------
 
@@ -405,6 +395,8 @@ class ProgrammingActivity : AppCompatActivity() {
             Sample("elif", "elif"),
             Sample("else", "else"),
             Sample("clickIf", "click if"),
+            Sample("elseClickIf", "else click if"),
+            Sample("elseClick", "else click"),
             Sample("delayUntil", "delayUntil")
         )
         2 -> listOf(
@@ -494,9 +486,8 @@ class ProgrammingActivity : AppCompatActivity() {
         return sc
     }
 
-    /** 点按样板积木即可快速追加；elif/else 自动合并进最近的 if 分支链 */
+    /** 点按样板积木即可快速追加；elif/else/else click if/else click 自动合并进最近的分支链 */
     private fun quickAppendFromPalette(type: String) {
-        val card = defaultCard(type)
         val baseList = if (
             flow.program.size == 1 &&
             flow.program[0].type == "while"
@@ -505,31 +496,37 @@ class ProgrammingActivity : AppCompatActivity() {
         } else {
             flow.program
         }
-        if (type == "elif" || type == "else") {
-            // 优先找列表末尾可挂载的 if 链，自动合并成整体
+        if (isBranchTail(type)) {
+            // 优先找列表末尾可挂载的分支链，自动合并成整体
             var insIdx = -1
             for (i in baseList.indices.reversed()) {
-                if (baseList[i].type == "if") {
+                if (isBranchStarter(baseList[i].type)) {
                     val end = branchChainEnd(baseList, i)
                     val lastType = baseList[end - 1].type
-                    if (type == "elif") {
-                        insIdx = if (lastType == "else") end - 1 else end
+                    if (isBranchMiddle(type)) {
+                        insIdx = if (isBranchEnd(lastType)) end - 1 else end
                         break
-                    } else if (lastType != "else") {
+                    } else if (!isBranchEnd(lastType)) {
                         insIdx = end
                         break
                     }
                 }
             }
-            if (insIdx >= 0 && insertOk(baseList, insIdx, card)) {
-                baseList.add(insIdx, card)
-                save(); rebuild()
-                return
+            if (insIdx >= 0) {
+                val allowed = CardRules.availableDetectedSnapIdsForList(flow, baseList, insIdx)
+                val card = defaultCard(type, allowed)
+                if (insertOk(baseList, insIdx, card)) {
+                    baseList.add(insIdx, card)
+                    save(); rebuild()
+                    return
+                }
             }
-            val msg = if (type == "elif") "没有可合并的 if 分支" else "没有可挂载 else 的 if/elif 分支"
+            val msg = if (isBranchMiddle(type)) "没有可合并的 if / click if 分支" else "没有可挂载分支尾（或末尾已有 else / else click）"
             toast(msg)
             return
         }
+        val allowed = CardRules.availableDetectedSnapIdsForList(flow, baseList, baseList.size)
+        val card = defaultCard(type, allowed)
         if (!insertOk(baseList, baseList.size, card)) {
             toast("当前位置无法插入该积木")
             return
@@ -543,8 +540,8 @@ class ProgrammingActivity : AppCompatActivity() {
     private var startY = 0f
     private var dragging = false
 
-    private fun defaultCard(type: String): Card {
-        val c = CardRules.defaultCard(type, flow, this)
+    private fun defaultCard(type: String, allowedSnapIds: Set<String> = emptySet()): Card {
+        val c = CardRules.defaultCard(type, flow, this, allowedSnapIds)
         if (type == "func") {
             val curFn = activeFuncId
             val candidate = store.listFuncs().firstOrNull {
@@ -574,7 +571,7 @@ class ProgrammingActivity : AppCompatActivity() {
     private fun renderCards(cards: MutableList<Card>, parent: LinearLayout) {
         var i = 0
         while (i < cards.size) {
-            if (cards[i].type == "if") {
+            if (isBranchStarter(cards[i].type)) {
                 val end = branchChainEnd(cards, i)
                 if (end - i > 1) {
                     renderBranchChain(cards, i, end, parent)
@@ -603,65 +600,154 @@ class ProgrammingActivity : AppCompatActivity() {
         })
     }
 
-    /** 把连续的 [if, elif*, else?] 合并为同一块不可拆分的橙色多卡口整体 */
+    /** 把连续分支链合并为不可拆分的橙色整体：纯 C-block 链用一体爪框，含快捷叶积木的混合链用咬合分组 */
     private fun renderBranchChain(siblings: MutableList<Card>, start: Int, end: Int, parent: LinearLayout) {
-        val th = blockTheme("if")
         val count = end - start
-        val outer = ScratchBranchChainLayout(
-            context = this,
-            dp = d,
-            fillColor = th.fill,
-            strokeColor = th.stroke,
-            hasTopNotch = true,
-            hasBottomTab = true
-        ).apply {
-            setPadding(0, 0, 0, dp(ScratchGeom.JAW_H_DP))
-        }
         val leadCard = siblings[start]
-        for (idx in start until end) {
-            val card = siblings[idx]
-            val armTh = blockTheme(card.type)
-            blockRefs[card] = BlockRef(siblings, idx)
-            val isFirst = idx == start
-            val header = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                setPadding(
-                    dp(12f),
-                    dp(if (isFirst) 7f + ScratchGeom.NOTCH_DEPTH_DP else 7f),
-                    dp(8f),
-                    dp(7f)
-                )
-                minimumHeight = dp(if (isFirst) 44f else 38f)
-                isClickable = true
-                setOnClickListener { editCard(card) }
-                addView(buildBlockLabelRow(card, armTh), LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply {
-                    marginEnd = dp(6f)
+        val allContainers = (start until end).all { isContainer(siblings[it].type) }
+        val chainView: View = if (allContainers) {
+            val th = blockTheme("if")
+            val outer = ScratchBranchChainLayout(
+                context = this,
+                dp = d,
+                fillColor = th.fill,
+                strokeColor = th.stroke,
+                hasTopNotch = true,
+                hasBottomTab = true
+            ).apply {
+                setPadding(0, 0, 0, dp(ScratchGeom.JAW_H_DP))
+            }
+            for (idx in start until end) {
+                val card = siblings[idx]
+                val armTh = blockTheme(card.type)
+                blockRefs[card] = BlockRef(siblings, idx)
+                val isFirst = idx == start
+                val header = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding(
+                        dp(12f),
+                        dp(if (isFirst) 7f + ScratchGeom.NOTCH_DEPTH_DP else 7f),
+                        dp(8f),
+                        dp(7f)
+                    )
+                    minimumHeight = dp(if (isFirst) 44f else 38f)
+                    isClickable = true
+                    setOnClickListener { editCard(card) }
+                    addView(buildBlockLabelRow(card, armTh), LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply {
+                        marginEnd = dp(6f)
+                    })
+                    addView(deleteArmBtn(siblings, idx, start, end))
+                }
+                header.setOnLongClickListener {
+                    startBlockDrag(outer, siblings, start, count, leadCard)
+                    true
+                }
+                outer.addView(header)
+                val bodyPanel = buildPanel(card.body, extraBottomForMidArm = idx < end - 1)
+                outer.addView(bodyPanel, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
+                    marginStart = dp(ScratchGeom.SPINE_W_DP)
                 })
-                addView(deleteArmBtn(siblings, idx, start, end))
             }
-            // 长按链中任一分支头均拖动整条 if-elif-else，无法单独拆出 elif/else
-            header.setOnLongClickListener {
-                startBlockDrag(outer, siblings, start, count, leadCard)
-                true
+            outer
+        } else {
+            val group = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                clipChildren = false
+                clipToPadding = false
             }
-            outer.addView(header)
-            val bodyPanel = buildPanel(card.body, extraBottomForMidArm = idx < end - 1)
-            outer.addView(bodyPanel, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
-                marginStart = dp(ScratchGeom.SPINE_W_DP)
-            })
+            for (idx in start until end) {
+                val card = siblings[idx]
+                val armTh = blockTheme(card.type)
+                blockRefs[card] = BlockRef(siblings, idx)
+                val armView: View = if (isContainer(card.type)) {
+                    val cOuter = ScratchCBlockLayout(
+                        context = this,
+                        dp = d,
+                        fillColor = armTh.fill,
+                        strokeColor = armTh.stroke,
+                        hasTopNotch = true,
+                        hasBottomTab = true,
+                        isMiddleBranch = idx > start
+                    ).apply {
+                        setPadding(0, 0, 0, dp(ScratchGeom.JAW_H_DP))
+                    }
+                    val header = LinearLayout(this).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = Gravity.CENTER_VERTICAL
+                        setPadding(
+                            dp(12f),
+                            dp(if (idx == start) 7f + ScratchGeom.NOTCH_DEPTH_DP else 7f),
+                            dp(8f),
+                            dp(7f)
+                        )
+                        minimumHeight = dp(if (idx == start) 44f else 38f)
+                        isClickable = true
+                        setOnClickListener { editCard(card) }
+                        addView(buildBlockLabelRow(card, armTh), LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply {
+                            marginEnd = dp(6f)
+                        })
+                        addView(deleteArmBtn(siblings, idx, start, end))
+                    }
+                    header.setOnLongClickListener {
+                        startBlockDrag(group, siblings, start, count, leadCard)
+                        true
+                    }
+                    cOuter.addView(header)
+                    val bodyPanel = buildPanel(card.body, extraBottomForMidArm = idx < end - 1)
+                    cOuter.addView(bodyPanel, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
+                        marginStart = dp(ScratchGeom.SPINE_W_DP)
+                    })
+                    cOuter
+                } else {
+                    LinearLayout(this).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = Gravity.CENTER_VERTICAL
+                        background = ScratchStackDrawable(
+                            dp = d,
+                            fillColor = armTh.fill,
+                            strokeColor = armTh.stroke,
+                            hasTopNotch = true,
+                            hasBottomTab = true
+                        )
+                        setPadding(
+                            dp(12f),
+                            dp(8f + ScratchGeom.NOTCH_DEPTH_DP),
+                            dp(8f),
+                            dp(8f + ScratchGeom.NOTCH_DEPTH_DP)
+                        )
+                        minimumHeight = dp(48f)
+                        isClickable = true
+                        setOnClickListener { editCard(card) }
+                        setOnLongClickListener {
+                            startBlockDrag(group, siblings, start, count, leadCard)
+                            true
+                        }
+                        addView(buildBlockLabelRow(card, armTh), LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply {
+                            marginEnd = dp(6f)
+                        })
+                        addView(deleteArmBtn(siblings, idx, start, end))
+                    }
+                }
+                val isLastArm = idx == end - 1
+                group.addView(armView, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
+                    bottomMargin = if (!isLastArm) -dp(ScratchGeom.NOTCH_DEPTH_DP) else 0
+                })
+            }
+            group
         }
-        viewStartIdx[outer] = start
-        attachBlockDnD(outer, siblings, start, count = count, leadCard = leadCard)
+
+        viewStartIdx[chainView] = start
+        attachBlockDnD(chainView, siblings, start, count = count, leadCard = leadCard)
         val hasNext = end < siblings.size
         val overlap = if (hasNext) -dp(ScratchGeom.NOTCH_DEPTH_DP) else 0
         val rootGap = if (parent === scriptList && !hasNext) dp(6f) else 0
-        parent.addView(outer, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
+        parent.addView(chainView, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
             bottomMargin = overlap + rootGap
         })
     }
 
-    /** 合并分支链的 ✕：删中间 elif 或末尾 else 直接删该层；删 if 则确认后删掉整条链 */
+    /** 合并分支链的 ✕：删中间/末尾分支层直接删该层；删起始头则确认后删掉整条链 */
     private fun deleteArmBtn(siblings: MutableList<Card>, idx: Int, start: Int, end: Int): TextView =
         TextView(this).apply {
             text = "✕"
@@ -678,7 +764,7 @@ class ProgrammingActivity : AppCompatActivity() {
                     val armCount = end - start
                     confirmDialog(
                         title = "删除整条分支链",
-                        message = "将一并移除该组共 $armCount 层（if / elif / else）及其内部积木。",
+                        message = "将一并移除该组共 $armCount 层分支及其内部积木。",
                         accentColor = COL_BRANCH,
                         confirmText = "删除整个",
                         danger = true
@@ -710,7 +796,7 @@ class ProgrammingActivity : AppCompatActivity() {
             setOnClickListener {
                 if (idx !in siblings.indices) return@setOnClickListener
                 if (!removalOk(siblings, idx)) {
-                    toast("后面的 elif/else 依赖这个积木，先处理后面的分支")
+                    toast("后面的分支（elif / else / else click）依赖这个积木，先处理后面的分支")
                     return@setOnClickListener
                 }
                 siblings.removeAt(idx)
@@ -734,16 +820,113 @@ class ProgrammingActivity : AppCompatActivity() {
             }
         }
 
-    /** 可换行参数流式行（简易 LinearLayout 横排 + 副行，保证小屏不截断） */
+    /** 自适应折行布局：宽屏保持单行（如 click [A] if 检测到 [xxx]），窄屏自动换行对齐 */
+    private inner class WrapRowLayout : ViewGroup(this@ProgrammingActivity) {
+        private val lineGap = dp(4f)
+
+        override fun generateDefaultLayoutParams(): LayoutParams =
+            MarginLayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT)
+
+        override fun generateLayoutParams(p: LayoutParams): LayoutParams =
+            if (p is MarginLayoutParams) p else MarginLayoutParams(p)
+
+        override fun checkLayoutParams(p: LayoutParams?): Boolean = p is MarginLayoutParams
+
+        override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+            val wMode = MeasureSpec.getMode(widthMeasureSpec)
+            val maxW = if (wMode == MeasureSpec.UNSPECIFIED) Int.MAX_VALUE
+            else (MeasureSpec.getSize(widthMeasureSpec) - paddingLeft - paddingRight).coerceAtLeast(1)
+
+            var lineW = 0
+            var lineH = 0
+            var maxLineW = 0
+            var totalH = 0
+            var lineHasChild = false
+
+            for (i in 0 until childCount) {
+                val ch = getChildAt(i)
+                if (ch.visibility == View.GONE) continue
+                val lp = ch.layoutParams as MarginLayoutParams
+                val cwSpec = if (maxW == Int.MAX_VALUE) {
+                    MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED)
+                } else {
+                    val avail = (maxW - lp.marginStart - lp.marginEnd).coerceAtLeast(1)
+                    MeasureSpec.makeMeasureSpec(avail, MeasureSpec.AT_MOST)
+                }
+                ch.measure(cwSpec, MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED))
+                val cw = ch.measuredWidth + lp.marginStart + lp.marginEnd
+                val chH = ch.measuredHeight + lp.topMargin + lp.bottomMargin
+
+                if (lineHasChild && lineW + cw > maxW) {
+                    maxLineW = maxOf(maxLineW, lineW)
+                    totalH += lineH + lineGap
+                    lineW = cw
+                    lineH = chH
+                } else {
+                    lineW += cw
+                    lineH = maxOf(lineH, chH)
+                    lineHasChild = true
+                }
+            }
+            if (lineHasChild) {
+                maxLineW = maxOf(maxLineW, lineW)
+                totalH += lineH
+            }
+            setMeasuredDimension(
+                resolveSize(maxLineW + paddingLeft + paddingRight, widthMeasureSpec),
+                resolveSize(totalH + paddingTop + paddingBottom, heightMeasureSpec)
+            )
+        }
+
+        override fun onLayout(changed: Boolean, l: Int, t: Int, r: Int, b: Int) {
+            val maxW = (r - l - paddingLeft - paddingRight).coerceAtLeast(1)
+            val lines = ArrayList<Pair<MutableList<View>, Int>>()
+            var curLine = ArrayList<View>()
+            var lineW = 0
+            var lineH = 0
+
+            for (i in 0 until childCount) {
+                val ch = getChildAt(i)
+                if (ch.visibility == View.GONE) continue
+                val lp = ch.layoutParams as MarginLayoutParams
+                val cw = ch.measuredWidth + lp.marginStart + lp.marginEnd
+                val chH = ch.measuredHeight + lp.topMargin + lp.bottomMargin
+                if (curLine.isNotEmpty() && lineW + cw > maxW) {
+                    lines.add(curLine to lineH)
+                    curLine = ArrayList()
+                    lineW = cw
+                    lineH = chH
+                } else {
+                    lineW += cw
+                    lineH = maxOf(lineH, chH)
+                }
+                curLine.add(ch)
+            }
+            if (curLine.isNotEmpty()) lines.add(curLine to lineH)
+
+            var y = paddingTop
+            for ((idx, pair) in lines.withIndex()) {
+                val (row, rowH) = pair
+                var x = paddingLeft
+                for (ch in row) {
+                    val lp = ch.layoutParams as MarginLayoutParams
+                    val chTop = y + ((rowH - (ch.measuredHeight + lp.topMargin + lp.bottomMargin)) / 2) + lp.topMargin
+                    val chLeft = x + lp.marginStart
+                    ch.layout(chLeft, chTop, chLeft + ch.measuredWidth, chTop + ch.measuredHeight)
+                    x += lp.marginStart + ch.measuredWidth + lp.marginEnd
+                }
+                y += rowH + if (idx < lines.lastIndex) lineGap else 0
+            }
+        }
+    }
+
+    /** 可换行参数流式行（保证小屏不截断） */
     private fun buildBlockLabelRow(card: Card, th: BlockTheme): LinearLayout {
         val (primary, meta) = blockParts(card)
         val col = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
         }
-        val mainRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
+        val mainRow = WrapRowLayout()
         when (card.type) {
             "delay" -> {
                 mainRow.addView(text("delay", 13.5f, Color.WHITE, true).apply {
@@ -809,39 +992,38 @@ class ProgrammingActivity : AppCompatActivity() {
                 mainRow.addView(reporterPill(PointRefs.displayName(flow, card.ptA), th.pillFg))
                 mainRow.addView(reporterPill("×${card.repeatCount}", th.pillFg))
             }
-            "clickIf" -> {
-                mainRow.addView(text("click if", 13.5f, Color.WHITE, true).apply {
-                    setPadding(0, 0, dp(6f), 0)
-                })
-                mainRow.addView(reporterPill(snapCondLabel(card.snapId), th.pillFg))
-                val actRow = LinearLayout(this).apply {
-                    orientation = LinearLayout.HORIZONTAL
-                    gravity = Gravity.CENTER_VERTICAL
-                    setPadding(0, dp(4f), 0, 0)
-                }
-                if (card.dragMode) {
-                    actRow.addView(text("→ 拖动", 12.5f, 0xF5FFFFFF.toInt(), true).apply {
-                        setPadding(0, 0, dp(5f), 0)
-                    })
-                    actRow.addView(reporterPill(PointRefs.displayName(flow, card.ptA), th.pillFg))
-                    actRow.addView(text("→", 12f, 0xEEFFFFFF.toInt(), true).apply {
-                        setPadding(0, 0, dp(5f), 0)
-                    })
-                    actRow.addView(reporterPill(PointRefs.displayName(flow, card.ptB), th.pillFg))
+            "clickIf", "elseClickIf" -> {
+                val headWord = if (card.type == "elseClickIf") {
+                    if (card.dragMode) "else drag" else "else click"
                 } else {
-                    actRow.addView(text("→ 点击", 12.5f, 0xF5FFFFFF.toInt(), true).apply {
+                    if (card.dragMode) "drag" else "click"
+                }
+                mainRow.addView(text(headWord, 13.5f, Color.WHITE, true).apply {
+                    setPadding(0, 0, dp(5f), 0)
+                })
+                mainRow.addView(reporterPill(PointRefs.displayName(flow, card.ptA), th.pillFg))
+                if (card.dragMode) {
+                    mainRow.addView(text("→", 12.5f, 0xEEFFFFFF.toInt(), true).apply {
                         setPadding(0, 0, dp(5f), 0)
                     })
-                    actRow.addView(reporterPill(PointRefs.displayName(flow, card.ptA), th.pillFg))
+                    mainRow.addView(reporterPill(PointRefs.displayName(flow, card.ptB), th.pillFg))
                 }
-                col.addView(mainRow)
-                col.addView(actRow)
-                if (meta.isNotEmpty()) {
-                    col.addView(text(meta, 11f, 0xE6FFFFFF.toInt(), false).apply {
-                        setPadding(dp(1f), dp(3f), 0, 0)
+                mainRow.addView(text("if 检测到", 13.5f, Color.WHITE, true).apply {
+                    setPadding(dp(1f), 0, dp(5f), 0)
+                })
+                mainRow.addView(reporterPill(snapNameLabel(card.snapId), th.pillFg))
+            }
+            "elseClick" -> {
+                mainRow.addView(text(if (card.dragMode) "else drag" else "else click", 13.5f, Color.WHITE, true).apply {
+                    setPadding(0, 0, dp(5f), 0)
+                })
+                mainRow.addView(reporterPill(PointRefs.displayName(flow, card.ptA), th.pillFg))
+                if (card.dragMode) {
+                    mainRow.addView(text("→", 12.5f, 0xEEFFFFFF.toInt(), true).apply {
+                        setPadding(0, 0, dp(5f), 0)
                     })
+                    mainRow.addView(reporterPill(PointRefs.displayName(flow, card.ptB), th.pillFg))
                 }
-                return col
             }
             "if", "elif" -> {
                 mainRow.addView(text(th.tag, 13.5f, Color.WHITE, true).apply {
@@ -874,7 +1056,7 @@ class ProgrammingActivity : AppCompatActivity() {
                 mainRow.addView(text(primary, 13.5f, Color.WHITE, true))
             }
         }
-        col.addView(mainRow)
+        col.addView(mainRow, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
         if (meta.isNotEmpty()) {
             col.addView(text(meta, 11f, 0xE6FFFFFF.toInt(), false).apply {
                 setPadding(dp(1f), dp(3f), 0, 0)
@@ -944,6 +1126,10 @@ class ProgrammingActivity : AppCompatActivity() {
             })
             addView(deleteBtn(siblings, idx))
         }
+        header.setOnLongClickListener {
+            startBlockDrag(outer, siblings, idx, 1, card)
+            true
+        }
         outer.addView(header)
 
         // Scratch 开放式右卡口：左偏移脊柱宽度，右侧直接贴边无多余嵌套边框
@@ -1003,69 +1189,90 @@ class ProgrammingActivity : AppCompatActivity() {
     }
 
     /** 拆分主标题与次要参数行，让积木信息一目了然、不挤成一坨 */
-    private fun blockParts(c: Card): Pair<String, String> = when (c.type) {
-        "delay" -> "${c.ms}ms" to ""
-        "tap" -> {
-            val meta = ArrayList<String>()
-            if (c.dur != 40) meta.add("按住 ${c.dur}ms")
-            if (c.jitter > 0) meta.add("抖动 ${c.jitter}px")
-            if (!c.blocking) meta.add("不阻塞")
-            "「${PointRefs.displayName(flow, c.ptA)}」" to meta.joinToString(" · ")
+    private fun blockParts(c: Card): Pair<String, String> {
+        val outScopeWarn = if (CardRules.outOfScopeRelSnapIds(flow, c).isNotEmpty()) {
+            "⚠ 瞄准点未在前文检测，运行时无法解析"
+        } else null
+        fun joinMeta(items: MutableList<String>): String {
+            if (outScopeWarn != null) items.add(outScopeWarn)
+            return items.joinToString(" · ")
         }
-        "drag" -> {
-            val meta = if (c.dur != 300) "耗时 ${c.dur}ms" else ""
-            "「${PointRefs.displayName(flow, c.ptA)}」→「${PointRefs.displayName(flow, c.ptB)}」" to meta
-        }
-        "path" -> {
-            val ptsStr = c.ptPath.joinToString(" → ") { PointRefs.displayName(flow, it) }
-            ptsStr to "${c.ptPath.size} 点 · 总耗时 ${fmtMs(c.dur)}"
-        }
-        "func" -> {
-            val fn = if (c.funcId.isNotEmpty()) store.funcInfo(c.funcId) else null
-            val nm = fn?.name ?: if (c.funcId.isEmpty()) "未选择 func" else "已删除 func"
-            val meta = if (fn != null) "${fn.components} 素材 · ${fn.cards} 积木" else "点击选择或新建全局 func"
-            nm to meta
-        }
-        "multiTap" -> {
-            val meta = ArrayList<String>()
-            meta.add("间隔 ${fmtMs(c.intervalMs)}")
-            if (c.dur != 40) meta.add("按住 ${c.dur}ms")
-            if (c.jitter > 0) meta.add("抖动 ${c.jitter}px")
-            if (!c.blocking) meta.add("不阻塞")
-            "「${PointRefs.displayName(flow, c.ptA)}」 ×${c.repeatCount}" to meta.joinToString(" · ")
-        }
-        "clickIf" -> {
-            val meta = ArrayList<String>()
-            if (c.thresholdOverride > 0f) meta.add("阈值 ${f2(c.thresholdOverride)}")
-            if (c.dragMode) {
-                if (c.dur != 300) meta.add("耗时 ${c.dur}ms")
-            } else {
+        return when (c.type) {
+            "delay" -> "${c.ms}ms" to ""
+            "tap" -> {
+                val meta = ArrayList<String>()
                 if (c.dur != 40) meta.add("按住 ${c.dur}ms")
                 if (c.jitter > 0) meta.add("抖动 ${c.jitter}px")
                 if (!c.blocking) meta.add("不阻塞")
+                "「${PointRefs.displayName(flow, c.ptA)}」" to joinMeta(meta)
             }
-            snapCondLabel(c.snapId) to meta.joinToString(" · ")
+            "drag" -> {
+                val meta = ArrayList<String>()
+                if (c.dur != 300) meta.add("耗时 ${c.dur}ms")
+                "「${PointRefs.displayName(flow, c.ptA)}」→「${PointRefs.displayName(flow, c.ptB)}」" to joinMeta(meta)
+            }
+            "path" -> {
+                val ptsStr = c.ptPath.joinToString(" → ") { PointRefs.displayName(flow, it) }
+                val meta = mutableListOf("${c.ptPath.size} 点", "总耗时 ${fmtMs(c.dur)}")
+                ptsStr to joinMeta(meta)
+            }
+            "func" -> {
+                val fn = if (c.funcId.isNotEmpty()) store.funcInfo(c.funcId) else null
+                val nm = fn?.name ?: if (c.funcId.isEmpty()) "未选择 func" else "已删除 func"
+                val meta = if (fn != null) "${fn.components} 素材 · ${fn.cards} 积木" else "点击选择或新建全局 func"
+                nm to meta
+            }
+            "multiTap" -> {
+                val meta = ArrayList<String>()
+                meta.add("间隔 ${fmtMs(c.intervalMs)}")
+                if (c.dur != 40) meta.add("按住 ${c.dur}ms")
+                if (c.jitter > 0) meta.add("抖动 ${c.jitter}px")
+                if (!c.blocking) meta.add("不阻塞")
+                "「${PointRefs.displayName(flow, c.ptA)}」 ×${c.repeatCount}" to joinMeta(meta)
+            }
+            "clickIf", "elseClickIf" -> {
+                val meta = ArrayList<String>()
+                if (c.thresholdOverride > 0f) meta.add("阈值 ${f2(c.thresholdOverride)}")
+                if (c.dragMode) {
+                    if (c.dur != 300) meta.add("耗时 ${c.dur}ms")
+                } else {
+                    if (c.dur != 40) meta.add("按住 ${c.dur}ms")
+                    if (c.jitter > 0) meta.add("抖动 ${c.jitter}px")
+                    if (!c.blocking) meta.add("不阻塞")
+                }
+                snapNameLabel(c.snapId) to joinMeta(meta)
+            }
+            "elseClick" -> {
+                val meta = ArrayList<String>()
+                if (c.dragMode) {
+                    if (c.dur != 300) meta.add("耗时 ${c.dur}ms")
+                } else {
+                    if (c.dur != 40) meta.add("按住 ${c.dur}ms")
+                    if (c.jitter > 0) meta.add("抖动 ${c.jitter}px")
+                    if (!c.blocking) meta.add("不阻塞")
+                }
+                "「${PointRefs.displayName(flow, c.ptA)}」" to joinMeta(meta)
+            }
+            "if", "elif" -> condText(c) to thresholdMeta(c)
+            "else" -> "否则" to ""
+            "while" -> whileParts(c)
+            "delayUntil" -> {
+                val meta = ArrayList<String>()
+                if (c.thresholdOverride > 0f) meta.add("阈值 ${f2(c.thresholdOverride)}")
+                if (c.maxTimeMs > 0) meta.add("超时 ${fmtMs(c.maxTimeMs)}")
+                if (c.intervalMs > 0) meta.add("间隔 ${fmtMs(c.intervalMs)}")
+                condText(c) to meta.joinToString(" · ")
+            }
+            "break" -> "跳出循环" to ""
+            "continue" -> "下一轮" to ""
+            else -> c.type to ""
         }
-        "if", "elif" -> condText(c) to thresholdMeta(c)
-        "else" -> "否则" to ""
-        "while" -> whileParts(c)
-        "delayUntil" -> {
-            val meta = ArrayList<String>()
-            if (c.thresholdOverride > 0f) meta.add("阈值 ${f2(c.thresholdOverride)}")
-            if (c.maxTimeMs > 0) meta.add("超时 ${fmtMs(c.maxTimeMs)}")
-            if (c.intervalMs > 0) meta.add("间隔 ${fmtMs(c.intervalMs)}")
-            condText(c) to meta.joinToString(" · ")
-        }
-        "break" -> "跳出循环" to ""
-        "continue" -> "下一轮" to ""
-        else -> c.type to ""
     }
 
-    private fun snapCondLabel(snapId: String): String {
+    private fun snapNameLabel(snapId: String): String {
         if (snapId.isBlank()) return "未绑定快照"
         val s = flow.snapshots.firstOrNull { it.id == snapId }
-        val nm = s?.name?.takeIf { it.isNotBlank() } ?: "已删除快照"
-        return "检测到「$nm」"
+        return s?.name?.takeIf { it.isNotBlank() } ?: "已删除快照"
     }
 
     private fun thresholdMeta(c: Card): String =
@@ -1139,7 +1346,7 @@ class ProgrammingActivity : AppCompatActivity() {
             val ch = panel.getChildAt(i)
             if (ch === indicator || ch.tag == "empty_hint") continue
             val start = viewStartIdx[ch] ?: lastEnd
-            val end = if (start in list.indices && list[start].type == "if") branchChainEnd(list, start) else start + 1
+            val end = if (start in list.indices && isBranchStarter(list[start].type)) branchChainEnd(list, start) else start + 1
             if (y < ch.top + ch.height / 2f) return start
             lastEnd = end
         }
@@ -1243,22 +1450,13 @@ class ProgrammingActivity : AppCompatActivity() {
 
         val srcList = dragSrcList
         val srcIdx = dragSrcIdx
-        val movingCards: List<Card> = if (isNew) {
-            listOf(dc.fresh())
-        } else {
+        if (!isNew) {
             if (srcList == null || srcIdx < 0 || srcIdx + count > srcList.size) { clearDrag(); return }
-            if (count == 1 && !removalOk(srcList, srcIdx)) {
-                toast("后面的 elif/else 依赖这个积木，先处理后面的分支")
+            if (!CardRules.chainRemovalOk(srcList, srcIdx, count)) {
+                toast("后面的分支（elif / else / else click）依赖这个积木，先处理后面的分支")
                 clearDrag(); return
             }
-            srcList.subList(srcIdx, srcIdx + count).toList()
         }
-        // 禁止把容器或分支链拖进自己的内部卡槽
-        if (!isNew && containsList(movingCards, targetList)) {
-            toast("不能把积木拖进它自己的内部")
-            clearDrag(); return
-        }
-
         // 计算移除后的插入位置
         var ins = index.coerceIn(0, targetList.size)
         if (!isNew && srcList === targetList) {
@@ -1274,11 +1472,22 @@ class ProgrammingActivity : AppCompatActivity() {
             sim.addAll(targetList)
         }
         ins = ins.coerceIn(0, sim.size)
+        val movingCards: List<Card> = if (isNew) {
+            val allowed = CardRules.availableDetectedSnapIdsForList(flow, sim, ins)
+            listOf(defaultCard(dc.type, allowed))
+        } else {
+            srcList!!.subList(srcIdx, srcIdx + count).toList()
+        }
+        // 禁止把容器或分支链拖进自己的内部卡槽
+        if (!isNew && containsList(movingCards, targetList)) {
+            toast("不能把积木拖进它自己的内部")
+            clearDrag(); return
+        }
         if (!insertOk(sim, ins, movingCards.first())) {
             val msg = when (movingCards.first().type) {
-                "elif" -> "elif 只能接在 if 下方"
-                "else" -> "else 只能接在 if / elif 下方，且后面不能再跟 elif/else"
-                else -> "不能插进 if 与 elif/else 之间"
+                "elif", "elseClickIf" -> "${blockTheme(movingCards.first().type).tag} 只能接在 if / click if / elif / else click if 下方"
+                "else", "elseClick" -> "${blockTheme(movingCards.first().type).tag} 只能接在 if / click if / elif / else click if 下方，且后面不能再接分支"
+                else -> "不能插进分支链中间"
             }
             toast(msg)
             clearDrag(); return
@@ -1426,10 +1635,16 @@ class ProgrammingActivity : AppCompatActivity() {
         dlg.show()
     }
 
-    private fun choosePoint(title: String, onPick: (String) -> Unit) {
-        val opts = PointRefs.allPoints(flow)
+    private fun choosePoint(title: String, card: Card, onPick: (String) -> Unit) {
+        val allowed = CardRules.availableDetectedSnapIds(flow, card)
+        val opts = PointRefs.scopedPoints(flow, allowed)
         if (opts.isEmpty()) {
-            toast("还没有坐标点，请回编辑层用「+点」创建")
+            val msg = if (flow.snapshots.any { it.rels.isNotEmpty() }) {
+                "暂无可选点：还没有绝对点，瞄准点需先在当前分支/循环前文检测到快照"
+            } else {
+                "还没有坐标点，请回编辑层用「+点」创建"
+            }
+            toast(msg)
             return
         }
         chooseItemDialog(title, COL_TAP, opts.map { it.label }) { i -> onPick(opts[i].ref) }
@@ -1527,7 +1742,8 @@ class ProgrammingActivity : AppCompatActivity() {
             "path" -> editPath(card)
             "func" -> editFunc(card)
             "multiTap" -> editMultiTap(card)
-            "clickIf" -> editClickIf(card)
+            "clickIf", "elseClickIf" -> editClickIf(card)
+            "elseClick" -> editElseClick(card)
             "if", "elif" -> editBranch(card)
             "while" -> editWhile(card)
             "delayUntil" -> editDelayUntil(card)
@@ -1538,6 +1754,7 @@ class ProgrammingActivity : AppCompatActivity() {
     }
 
     private fun editPath(card: Card) {
+        val allowed = CardRules.availableDetectedSnapIds(flow, card)
         val box = formBox()
         val waypoints = ArrayList(card.ptPath)
         val wpList = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
@@ -1577,7 +1794,7 @@ class ProgrammingActivity : AppCompatActivity() {
                     gravity = Gravity.CENTER_VERTICAL
                 }
                 val pickBtn = selectRow("${idx + 1}. ${PointRefs.displayName(flow, ref)}  ›") {
-                    choosePoint("替换第 ${idx + 1} 个轨迹点") { newRef ->
+                    choosePoint("替换第 ${idx + 1} 个轨迹点", card) { newRef ->
                         waypoints[idx] = newRef
                         refreshWaypoints()
                     }
@@ -1621,7 +1838,7 @@ class ProgrammingActivity : AppCompatActivity() {
             setPadding(dp(12f), dp(10f), dp(12f), dp(10f))
             background = roundedRipple(addBg, 10f, addRipple, addStroke, 1.2f)
             setOnClickListener {
-                choosePoint("选择要追加的轨迹点") { newRef ->
+                choosePoint("选择要追加的轨迹点", card) { newRef ->
                     waypoints.add(newRef)
                     refreshWaypoints()
                 }
@@ -1638,6 +1855,7 @@ class ProgrammingActivity : AppCompatActivity() {
             val dur = durEt.text.toString().trim().toIntOrNull()
             when {
                 waypoints.size < 2 -> { toast("path 至少需要 2 个轨迹点"); false }
+                waypoints.any { !PointRefs.isAllowedInScope(it, allowed) } -> { toast("存在前文未检测到的瞄准点，请替换为当前可用点"); false }
                 dur == null || dur < 1 -> { toast("总滑动时长至少 1 ms"); false }
                 else -> true
             }
@@ -1948,7 +2166,8 @@ class ProgrammingActivity : AppCompatActivity() {
         dlg.show()
     }
 
-    private fun choosePointForSnap(title: String, preferSnapId: String, onPick: (String) -> Unit) {
+    private fun choosePointForSnap(title: String, preferSnapId: String, card: Card, onPick: (String) -> Unit) {
+        val allowed = CardRules.availableDetectedSnapIds(flow, card, overrideSnapId = preferSnapId)
         val snap = flow.snapshots.firstOrNull { it.id == preferSnapId }
         val opts = ArrayList<PointRefs.Option>()
         val usedRefs = HashSet<String>()
@@ -1956,26 +2175,27 @@ class ProgrammingActivity : AppCompatActivity() {
             for (rp in snap.rels) {
                 val ref = PointRefs.rel(snap.id, rp.id)
                 val nm = rp.name.takeIf { it.isNotBlank() } ?: rp.id
-                opts.add(PointRefs.Option(ref, "「$nm」（本快照相对点）"))
+                opts.add(PointRefs.Option(ref, "「$nm」（本快照瞄准点）"))
                 usedRefs.add(ref)
             }
         }
-        for (o in PointRefs.allPoints(flow)) {
+        for (o in PointRefs.scopedPoints(flow, allowed)) {
             if (usedRefs.add(o.ref)) opts.add(o)
         }
         if (opts.isEmpty()) {
-            toast("还没有坐标点，请回编辑层用「采样」添加相对点或「+点」创建")
+            toast("还没有可用坐标点，请先为所选快照采样瞄准点或用「+点」创建")
             return
         }
         chooseItemDialog(title, COL_BRANCH, opts.map { it.label }) { i -> onPick(opts[i].ref) }
     }
 
     private fun editMultiTap(card: Card) {
+        val allowed = CardRules.availableDetectedSnapIds(flow, card)
         val box = formBox()
         var sel = card.ptA
         val ptBtn = selectRow("坐标点：" + PointRefs.displayName(flow, sel) + "  ›") { }
         ptBtn.setOnClickListener {
-            choosePoint("选择连点的坐标点") { ref ->
+            choosePoint("选择连点的坐标点", card) { ref ->
                 sel = ref
                 ptBtn.text = "坐标点：" + PointRefs.displayName(flow, ref) + "  ›"
             }
@@ -1996,6 +2216,7 @@ class ProgrammingActivity : AppCompatActivity() {
             val jit = jitEt.text.toString().trim().ifEmpty { "0" }.toIntOrNull()
             when {
                 sel.isBlank() -> { toast("请选择坐标点"); false }
+                !PointRefs.isAllowedInScope(sel, allowed) -> { toast("该瞄准点所属快照尚未在当前分支/循环前文检测到，请重新选择"); false }
                 cnt == null || cnt < 1 -> { toast("连点次数至少 1 次"); false }
                 iv == null || iv < 0 -> { toast("每次间隔请输入 ≥0 的整数 ms"); false }
                 dur == null || dur < 1 -> { toast("按住时长至少 1 ms"); false }
@@ -2020,6 +2241,7 @@ class ProgrammingActivity : AppCompatActivity() {
         var selA = card.ptA
         var selB = card.ptB
         val defs = AppPrefs.getDefaults(this)
+        val titlePrefix = if (card.type == "elseClickIf") "else click if" else "click if"
 
         val modeTray = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -2116,7 +2338,6 @@ class ProgrammingActivity : AppCompatActivity() {
             chooseSnapshot("选择要检测的快照", allowNone = false) { id ->
                 selSnap = id
                 refreshSnapLabel()
-                // 若当前点击点不属于所选快照的相对点，自动带出该快照的首个相对点（快捷语法糖）
                 val s = flow.snapshots.firstOrNull { it.id == id }
                 val belongA = PointRefs.parseRel(selA)?.first == id
                 if (!belongA && s != null && s.rels.isNotEmpty()) {
@@ -2129,28 +2350,32 @@ class ProgrammingActivity : AppCompatActivity() {
             }
         }
         btnA.setOnClickListener {
-            val title = if (isDrag) "选择拖动起点（优先当前快照相对点）" else "选择命中后点击的点（优先当前快照相对点）"
-            choosePointForSnap(title, selSnap) { ref ->
+            val title = if (isDrag) "选择拖动起点（优先当前快照瞄准点）" else "选择命中后点击的点（优先当前快照瞄准点）"
+            choosePointForSnap(title, selSnap, card) { ref ->
                 selA = ref
                 refreshPointLabels()
             }
         }
         btnB.setOnClickListener {
-            choosePointForSnap("选择拖动终点（优先当前快照相对点）", selSnap) { ref ->
+            choosePointForSnap("选择拖动终点（优先当前快照瞄准点）", selSnap, card) { ref ->
                 selB = ref
                 refreshPointLabels()
             }
         }
 
-        formDialog("click if 设置", COL_BRANCH, box, {
+        formDialog("$titlePrefix 设置", COL_BRANCH, box, {
             val dur = durEt.text.toString().trim().toIntOrNull()
             val jit = jitEt.text.toString().trim().ifEmpty { "0" }.toIntOrNull()
             val thRaw = thrEt.text.toString().trim()
             val th = if (thRaw.isEmpty()) 0f else thRaw.toFloatOrNull()
+            val allowed = CardRules.availableDetectedSnapIds(flow, card, overrideSnapId = selSnap)
             when {
                 selSnap.isBlank() || flow.snapshots.none { it.id == selSnap } -> { toast("请先选择要识别的快照"); false }
                 selA.isBlank() -> { toast(if (isDrag) "请选择起点" else "请选择点击点"); false }
                 isDrag && selB.isBlank() -> { toast("请选择终点"); false }
+                !PointRefs.isAllowedInScope(selA, allowed) || (isDrag && !PointRefs.isAllowedInScope(selB, allowed)) -> {
+                    toast("所选瞄准点不属于当前快照或前文已检测的快照"); false
+                }
                 dur == null || dur < 1 -> { toast("持续时间至少 1 ms"); false }
                 !isDrag && (jit == null || jit < 0) -> { toast("抖动请输入 ≥0 的整数 px"); false }
                 th == null || (th != 0f && (th < 0.5f || th > 1f)) -> { toast("阈值覆盖要在 0.50~1.00 之间（或 0 用默认）"); false }
@@ -2165,6 +2390,127 @@ class ProgrammingActivity : AppCompatActivity() {
             card.jitter = if (isDrag) 0 else (jitEt.text.toString().trim().toIntOrNull() ?: 0).coerceAtLeast(0)
             card.blocking = if (isDrag) true else swBlock.isChecked
             card.thresholdOverride = (thrEt.text.toString().trim().toFloatOrNull() ?: 0f)
+            save(); rebuild()
+        }
+    }
+
+    private fun editElseClick(card: Card) {
+        val allowed = CardRules.availableDetectedSnapIds(flow, card)
+        val box = formBox()
+        var isDrag = card.dragMode
+        var selA = card.ptA
+        var selB = card.ptB
+        val defs = AppPrefs.getDefaults(this)
+
+        val modeTray = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            background = rounded(colPanel, 10f, colBorder, 1f)
+            setPadding(dp(4f), dp(4f), dp(4f), dp(4f))
+        }
+        val tapModeBtn = text("单击", 13f, colSub, true).apply {
+            gravity = Gravity.CENTER
+            minHeight = dp(38f)
+            setPadding(0, dp(8f), 0, dp(8f))
+        }
+        val dragModeBtn = text("拖动", 13f, colSub, true).apply {
+            gravity = Gravity.CENTER
+            minHeight = dp(38f)
+            setPadding(0, dp(8f), 0, dp(8f))
+        }
+        modeTray.addView(tapModeBtn, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+        modeTray.addView(dragModeBtn, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginStart = dp(4f) })
+        box.addView(modeTray, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(4f) })
+
+        val btnA = selectRow("") { }
+        val btnB = selectRow("") { }
+        fun refreshPointLabels() {
+            val prefixA = if (isDrag) "起点：" else "点击点："
+            btnA.text = prefixA + PointRefs.displayName(flow, selA) + "  ›"
+            btnB.text = "终点：" + PointRefs.displayName(flow, selB) + "  ›"
+        }
+        refreshPointLabels()
+        box.addView(btnA, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(8f) })
+        box.addView(btnB, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(8f) })
+
+        val initialTapDur = if (!card.dragMode) card.dur else defs.tapDur
+        val initialDragDur = if (card.dragMode) card.dur else defs.dragDur
+        val (rDur, durEt) = fieldRow(
+            if (isDrag) "滑动时长 ms (≥1)" else "按住时长 ms (≥1)",
+            if (isDrag) initialDragDur.toString() else initialTapDur.toString()
+        )
+        val (rJit, jitEt) = fieldRow("随机抖动 px (0=不抖)", card.jitter.toString())
+        box.addView(pairRow(rDur, rJit))
+        val swBlock = switchCard("阻塞（关=与相邻点击同时发出）", card.blocking)
+        box.addView(swBlock, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(10f) })
+
+        fun applyModeUi(resetDurIfUntouched: Boolean) {
+            tapModeBtn.setTextColor(if (!isDrag) Color.WHITE else colSub)
+            tapModeBtn.background = if (!isDrag) rounded(COL_BRANCH, 8f) else rounded(Color.TRANSPARENT, 8f)
+            dragModeBtn.setTextColor(if (isDrag) Color.WHITE else colSub)
+            dragModeBtn.background = if (isDrag) rounded(COL_BRANCH, 8f) else rounded(Color.TRANSPARENT, 8f)
+            btnB.visibility = if (isDrag) View.VISIBLE else View.GONE
+            rJit.visibility = if (isDrag) View.GONE else View.VISIBLE
+            swBlock.visibility = if (isDrag) View.GONE else View.VISIBLE
+            val durLabel = rDur.getChildAt(0) as? TextView
+            durLabel?.text = if (isDrag) "滑动时长 ms (≥1)" else "按住时长 ms (≥1)"
+            if (resetDurIfUntouched) {
+                val curDur = durEt.text.toString().trim().toIntOrNull()
+                if (!isDrag && (curDur == null || curDur == initialDragDur || curDur == defs.dragDur)) {
+                    durEt.setText(initialTapDur.toString())
+                } else if (isDrag && (curDur == null || curDur == initialTapDur || curDur == defs.tapDur)) {
+                    durEt.setText(initialDragDur.toString())
+                }
+            }
+            refreshPointLabels()
+        }
+        applyModeUi(resetDurIfUntouched = false)
+
+        tapModeBtn.setOnClickListener {
+            if (isDrag) {
+                isDrag = false
+                applyModeUi(resetDurIfUntouched = true)
+            }
+        }
+        dragModeBtn.setOnClickListener {
+            if (!isDrag) {
+                isDrag = true
+                if (selB.isBlank()) selB = selA
+                applyModeUi(resetDurIfUntouched = true)
+            }
+        }
+        btnA.setOnClickListener {
+            choosePoint(if (isDrag) "选择拖动起点" else "选择点击坐标点", card) { ref ->
+                selA = ref
+                refreshPointLabels()
+            }
+        }
+        btnB.setOnClickListener {
+            choosePoint("选择拖动终点", card) { ref ->
+                selB = ref
+                refreshPointLabels()
+            }
+        }
+
+        formDialog("else click 设置", COL_BRANCH, box, {
+            val dur = durEt.text.toString().trim().toIntOrNull()
+            val jit = jitEt.text.toString().trim().ifEmpty { "0" }.toIntOrNull()
+            when {
+                selA.isBlank() -> { toast(if (isDrag) "请选择起点" else "请选择点击点"); false }
+                isDrag && selB.isBlank() -> { toast("请选择终点"); false }
+                !PointRefs.isAllowedInScope(selA, allowed) || (isDrag && !PointRefs.isAllowedInScope(selB, allowed)) -> {
+                    toast("该瞄准点所属快照尚未在当前分支/循环前文检测到，请重新选择"); false
+                }
+                dur == null || dur < 1 -> { toast("持续时间至少 1 ms"); false }
+                !isDrag && (jit == null || jit < 0) -> { toast("抖动请输入 ≥0 的整数 px"); false }
+                else -> true
+            }
+        }) {
+            card.dragMode = isDrag
+            card.ptA = selA
+            card.ptB = if (isDrag) selB else ""
+            card.dur = (durEt.text.toString().trim().toIntOrNull() ?: if (isDrag) 300 else 40).coerceAtLeast(1)
+            card.jitter = if (isDrag) 0 else (jitEt.text.toString().trim().toIntOrNull() ?: 0).coerceAtLeast(0)
+            card.blocking = if (isDrag) true else swBlock.isChecked
             save(); rebuild()
         }
     }
@@ -2190,11 +2536,12 @@ class ProgrammingActivity : AppCompatActivity() {
         }
 
     private fun editTap(card: Card) {
+        val allowed = CardRules.availableDetectedSnapIds(flow, card)
         val box = formBox()
         var sel = card.ptA
         val ptBtn = selectRow("坐标点：" + PointRefs.displayName(flow, sel) + "  ›") { }
         ptBtn.setOnClickListener {
-            choosePoint("选择点击的坐标点") { ref ->
+            choosePoint("选择点击的坐标点", card) { ref ->
                 sel = ref
                 ptBtn.text = "坐标点：" + PointRefs.displayName(flow, ref) + "  ›"
             }
@@ -2211,6 +2558,7 @@ class ProgrammingActivity : AppCompatActivity() {
             val jit = if (jitRaw.isEmpty()) 0 else jitRaw.toIntOrNull()
             when {
                 sel.isBlank() -> { toast("请选择坐标点"); false }
+                !PointRefs.isAllowedInScope(sel, allowed) -> { toast("该瞄准点所属快照尚未在当前分支/循环前文检测到，请重新选择"); false }
                 dur == null || dur < 1 -> { toast("持续时间至少 1 ms"); false }
                 jit == null || jit < 0 -> { toast("抖动请输入 ≥0 的整数 px"); false }
                 else -> true
@@ -2224,16 +2572,17 @@ class ProgrammingActivity : AppCompatActivity() {
     }
 
     private fun editDrag(card: Card) {
+        val allowed = CardRules.availableDetectedSnapIds(flow, card)
         val box = formBox()
         var selA = card.ptA
         var selB = card.ptB
         val btnA = selectRow("起点：" + PointRefs.displayName(flow, selA) + "  ›") { }
         val btnB = selectRow("终点：" + PointRefs.displayName(flow, selB) + "  ›") { }
         btnA.setOnClickListener {
-            choosePoint("选择拖动起点") { ref -> selA = ref; btnA.text = "起点：" + PointRefs.displayName(flow, ref) + "  ›" }
+            choosePoint("选择拖动起点", card) { ref -> selA = ref; btnA.text = "起点：" + PointRefs.displayName(flow, ref) + "  ›" }
         }
         btnB.setOnClickListener {
-            choosePoint("选择拖动终点") { ref -> selB = ref; btnB.text = "终点：" + PointRefs.displayName(flow, ref) + "  ›" }
+            choosePoint("选择拖动终点", card) { ref -> selB = ref; btnB.text = "终点：" + PointRefs.displayName(flow, ref) + "  ›" }
         }
         box.addView(btnA, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(6f) })
         box.addView(btnB, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(8f) })
@@ -2243,6 +2592,9 @@ class ProgrammingActivity : AppCompatActivity() {
             val dur = durEt.text.toString().trim().toIntOrNull()
             when {
                 selA.isBlank() || selB.isBlank() -> { toast("请选择起点和终点坐标点"); false }
+                !PointRefs.isAllowedInScope(selA, allowed) || !PointRefs.isAllowedInScope(selB, allowed) -> {
+                    toast("存在前文未检测到的瞄准点，请重新选择"); false
+                }
                 dur == null || dur < 1 -> { toast("持续时间至少 1 ms"); false }
                 else -> true
             }

@@ -6,7 +6,13 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Rect
+import android.view.Gravity
+import android.view.View
+import android.view.View.MeasureSpec
+import android.view.ViewGroup
 import android.widget.Button
+import android.widget.FrameLayout
+import android.widget.LinearLayout
 import android.widget.TextView
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
@@ -567,7 +573,404 @@ class ClickFlowFunctionalTest {
         assertNull(store.funcInfo(fn1.id))
         assertTrue(store.deleteFunc(fn2.id))
     }
+
+    @Test
+    fun `func exit switch and delete never leak _prefunc or pollute _autobackup`() {
+        val store = FlowStore(context())
+        store.listFuncs().forEach { store.deleteFunc(it.id) }
+        store.listSaves().filter { it.key != FlowStore.AUTO_KEY }.forEach { store.deleteArchive(it.key) }
+        store.newBlankWorking()
+
+        val fn = store.createFunc("共享子流")!!
+
+        // 1. Unbound draft -> loadFuncForEditing -> _prefunc hidden from listSaves & overwriteArchive rejected
+        val draft = Flow.initial("未绑定草稿")
+        draft.points.add(Point("p1", "草稿点", 0.4f, 0.4f))
+        store.save(draft)
+
+        assertTrue(store.loadFuncForEditing(fn.id))
+        val fnFlow = store.load()
+        fnFlow.points.add(Point("fp1", "func点", 0.1f, 0.1f))
+        store.save(fnFlow)
+
+        assertFalse(store.listSaves().any { it.key == FlowStore.PRE_FUNC_KEY })
+        assertFalse(store.overwriteArchive(FlowStore.PRE_FUNC_KEY))
+
+        // Delete active editing func -> restores unbound draft cleanly without leaving blank-but-bound state
+        assertTrue(store.deleteFunc(fn.id))
+        assertNull(store.editingFuncId)
+        assertNull(store.activeKey)
+        assertEquals("未绑定草稿", store.load().name)
+        assertEquals(1, store.load().points.size)
+        assertFalse(java.io.File(context().filesDir, "saves/${FlowStore.PRE_FUNC_KEY}").exists())
+
+        // 2. Bound archive A -> edit func2 -> switch to archive B -> _autobackup must NOT hold func2
+        val fn2 = store.createFunc("子流2")!!
+        val scriptA = Flow.initial("脚本A")
+        scriptA.points.add(Point("pa", "A点", 0.2f, 0.2f))
+        store.save(scriptA)
+        assertTrue(store.archiveCurrent("脚本A"))
+        val keyA = store.activeKey!!
+
+        store.newBlankWorking()
+        val scriptB = Flow.initial("脚本B")
+        scriptB.points.add(Point("pb", "B点", 0.8f, 0.8f))
+        store.save(scriptB)
+        assertTrue(store.archiveCurrent("脚本B"))
+        val keyB = store.activeKey!!
+
+        assertTrue(store.loadArchive(keyA))
+        val oldBackupContent = "脚本B" // from loading A over B
+        assertEquals(oldBackupContent, store.listSaves().firstOrNull { it.key == FlowStore.AUTO_KEY }?.name)
+
+        assertTrue(store.loadFuncForEditing(fn2.id))
+        val fn2Flow = store.load()
+        fn2Flow.points.add(Point("fp2", "func2点", 0.5f, 0.5f))
+        store.save(fn2Flow)
+
+        // exitFuncEditing restores A and MUST NOT overwrite _autobackup with fn2
+        assertTrue(store.exitFuncEditing())
+        assertEquals(keyA, store.activeKey)
+        assertEquals("脚本A", store.load().name)
+        assertEquals(oldBackupContent, store.listSaves().firstOrNull { it.key == FlowStore.AUTO_KEY }?.name)
+
+        // Switching from unbound draft + func editing directly to archive B saves draft into _autobackup (never func2)
+        store.newBlankWorking()
+        val unbound2 = Flow.initial("草稿2")
+        unbound2.points.add(Point("pu", "U点", 0.3f, 0.3f))
+        store.save(unbound2)
+        assertTrue(store.loadFuncForEditing(fn2.id))
+        assertTrue(store.loadArchive(keyB))
+        assertEquals(keyB, store.activeKey)
+        assertEquals("草稿2", store.listSaves().firstOrNull { it.key == FlowStore.AUTO_KEY }?.name)
+        assertFalse(java.io.File(context().filesDir, "saves/${FlowStore.PRE_FUNC_KEY}").exists())
+
+        store.deleteFunc(fn2.id)
+    }
+
+    @Test
+    fun `templateFinder distinguishes solid color target from luminance-matched gray distractors`() {
+        val frame = Bitmap.createBitmap(320, 200, Bitmap.Config.ARGB_8888)
+        frame.eraseColor(Color.WHITE)
+        val c = Canvas(frame)
+        val lumaGray = Color.rgb(76, 76, 76) // same gray luma as pure red (255*77 >> 8 == 76)
+        val grayPaint = Paint().apply { color = lumaGray }
+        // Place 6 gray distractors (> TOP_K = 5)
+        for (i in 0 until 6) {
+            val left = 10f + i * 45f
+            c.drawRect(left, 20f, left + 32f, 52f, grayPaint)
+        }
+        val redPaint = Paint().apply { color = Color.rgb(255, 0, 0) }
+        c.drawRect(220f, 120f, 252f, 152f, redPaint)
+
+        val tpl = Bitmap.createBitmap(32, 32, Bitmap.Config.ARGB_8888)
+        tpl.eraseColor(Color.rgb(255, 0, 0))
+
+        val finder = TemplateFinder(frame)
+        val m = finder.find(tpl, Rect(0, 0, 320, 200), emptyList(), 0.90f)
+        assertNotNull(m)
+        assertEquals(220, m!!.left)
+        assertEquals(120, m.top)
+        assertTrue("Expected high RGB solid match, got $m", m.conf >= 0.99f)
+    }
+
+    @Test
+    fun `cardRules covers deep descendant and branch edge cases`() {
+        val w = Card(type = "while")
+        val innerIf = Card(type = "if")
+        val deep = Card(type = "delay")
+        innerIf.body.add(deep)
+        w.body.add(innerIf)
+        assertFalse(CardRules.insertOk(w.body, 0, w))
+        assertFalse(CardRules.insertOk(deep.body, 0, w))
+        assertTrue(CardRules.insertOk(w.body, 0, Card(type = "delay")))
+
+        val ifIfElse = mutableListOf(Card(type = "if"), Card(type = "if"), Card(type = "else"))
+        assertFalse(CardRules.removalOk(ifIfElse, 1))
+        val elifDelay = mutableListOf(Card(type = "elif"), Card(type = "delay"))
+        assertTrue(CardRules.removalOk(elifDelay, 0))
+
+        val f = Flow.initial()
+        f.points.add(Point("p1", "A", 0.1f, 0.1f))
+        f.points.add(Point("p2", "B", 0.9f, 0.9f))
+        f.snapshots.add(Snapshot(id = "s1", name = "快照1", file = "x.png"))
+        val drag = CardRules.defaultCard("drag", f)
+        assertEquals(PointRefs.abs("p1"), drag.ptA)
+        assertEquals(PointRefs.abs("p2"), drag.ptB)
+        assertEquals(300, drag.dur)
+        val du = CardRules.defaultCard("delayUntil", f)
+        assertEquals("s1", du.snapId)
+        assertEquals(200, du.intervalMs)
+    }
+
+    @Test
+    fun `analyzeForwardedGesture distinguishes controlled drag, paused stop, flick, tap and long press`() {
+        val dp = 3f
+        // 1. Short tap
+        val tap = ClickFlowService.analyzeForwardedGesture(
+            listOf(
+                ClickFlowService.TouchSample(100f, 200f, 0L),
+                ClickFlowService.TouchSample(102f, 201f, 65L)
+            ),
+            moved = false,
+            density = dp
+        )
+        assertTrue(tap is ClickFlowService.ForwardedPlan.Tap)
+        assertEquals(65L, (tap as ClickFlowService.ForwardedPlan.Tap).durationMs)
+
+        // 2. Long press
+        val hold = ClickFlowService.analyzeForwardedGesture(
+            listOf(
+                ClickFlowService.TouchSample(100f, 200f, 0L),
+                ClickFlowService.TouchSample(101f, 200f, 620L)
+            ),
+            moved = false,
+            density = dp
+        )
+        assertTrue(hold is ClickFlowService.ForwardedPlan.Tap)
+        assertEquals(620L, (hold as ClickFlowService.ForwardedPlan.Tap).durationMs)
+
+        // 3. Long controlled drag ending slowly -> fast sweep + 110ms stationary settle (no overshoot fling)
+        val slowDragSamples = listOf(
+            ClickFlowService.TouchSample(500f, 1800f, 0L),
+            ClickFlowService.TouchSample(500f, 1200f, 400L),
+            ClickFlowService.TouchSample(500f, 400f, 900L),
+            ClickFlowService.TouchSample(500f, 388f, 1020L)
+        )
+        val slowPlan = ClickFlowService.analyzeForwardedGesture(slowDragSamples, moved = true, density = dp)
+        assertTrue("Expected ControlledDrag, got $slowPlan", slowPlan is ClickFlowService.ForwardedPlan.ControlledDrag)
+        slowPlan as ClickFlowService.ForwardedPlan.ControlledDrag
+        assertTrue(slowPlan.sweepDurationMs in 130L..320L)
+        assertEquals(110L, slowPlan.holdMs)
+
+        // 4. Fast drag followed by a 80ms pause with tiny jitter before lift -> must STILL be ControlledDrag
+        val pausedAfterFast = listOf(
+            ClickFlowService.TouchSample(500f, 1500f, 0L),
+            ClickFlowService.TouchSample(500f, 600f, 100L),
+            ClickFlowService.TouchSample(500f, 595f, 140L),
+            ClickFlowService.TouchSample(500f, 597f, 185L)
+        )
+        val pausedPlan = ClickFlowService.analyzeForwardedGesture(pausedAfterFast, moved = true, density = dp)
+        assertTrue("Expected ControlledDrag after settle pause, got $pausedPlan", pausedPlan is ClickFlowService.ForwardedPlan.ControlledDrag)
+
+        // 5. Continuous fast flick -> Fling matched to release speed
+        val flickSamples = listOf(
+            ClickFlowService.TouchSample(500f, 1400f, 0L),
+            ClickFlowService.TouchSample(500f, 1100f, 30L),
+            ClickFlowService.TouchSample(500f, 700f, 60L),
+            ClickFlowService.TouchSample(500f, 350f, 85L)
+        )
+        val flingPlan = ClickFlowService.analyzeForwardedGesture(flickSamples, moved = true, density = dp)
+        assertTrue("Expected Fling, got $flingPlan", flingPlan is ClickFlowService.ForwardedPlan.Fling)
+        flingPlan as ClickFlowService.ForwardedPlan.Fling
+        assertTrue(flingPlan.durationMs in 90L..380L)
+    }
+
+    @Test
+    fun `popupCardLayout centers card and keeps header and footer fixed while inner body scrolls`() {
+        val ctx = context()
+        fun buildCard(contentH: Int, maxCardH: Int): Triple<FrameLayout, PopupCardLayout, BoundedScrollView> {
+            val root = FrameLayout(ctx).apply { setPadding(20, 60, 20, 40) }
+            val card = PopupCardLayout(ctx, maxCardH).apply { setPadding(24, 20, 24, 20) }
+            val head = View(ctx).apply {
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 80)
+            }
+            val body = LinearLayout(ctx).apply {
+                orientation = LinearLayout.VERTICAL
+                minimumHeight = contentH
+            }
+            val scroll = BoundedScrollView(ctx, maxCardH).apply {
+                addView(body, ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+            }
+            val foot = View(ctx).apply {
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 90)
+            }
+            card.scrollBody = scroll
+            card.addView(head)
+            card.addView(scroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+            card.addView(foot)
+            root.addView(card, FrameLayout.LayoutParams(600, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER))
+            return Triple(root, card, scroll)
+        }
+
+        // Case A: Tall overflowing form inside 900px screen -> caps at maxCardH (650), keeps head & foot visible, centers vertically
+        val (rootTall, cardTall, scrollTall) = buildCard(contentH = 1400, maxCardH = 650)
+        rootTall.measure(MeasureSpec.makeMeasureSpec(800, MeasureSpec.EXACTLY), MeasureSpec.makeMeasureSpec(1200, MeasureSpec.EXACTLY))
+        rootTall.layout(0, 0, 800, 1200)
+        assertEquals(650, cardTall.measuredHeight)
+        assertEquals(440, scrollTall.measuredHeight) // 650 - (20+20 pad + 80 head + 90 foot) = 440
+        // Centered vertically within padded (top=60, bottom=1160) -> midpoint 610, card center = 610
+        val paddedCenterY = (60 + (1200 - 40)) / 2
+        val cardCenterY = (cardTall.top + cardTall.bottom) / 2
+        assertEquals(paddedCenterY, cardCenterY)
+        assertTrue(cardTall.top >= 60)
+        assertTrue(cardTall.bottom <= 1160)
+
+        // Case B: Short form -> hugs content tightly
+        val (rootShort, cardShort, scrollShort) = buildCard(contentH = 180, maxCardH = 650)
+        rootShort.measure(MeasureSpec.makeMeasureSpec(800, MeasureSpec.EXACTLY), MeasureSpec.makeMeasureSpec(1200, MeasureSpec.EXACTLY))
+        rootShort.layout(0, 0, 800, 1200)
+        assertEquals(180, scrollShort.measuredHeight)
+        assertEquals(20 + 20 + 80 + 180 + 90, cardShort.measuredHeight)
+
+        // Case C: Shrunk viewport (e.g. soft keyboard open leaving 500px total height -> 400px padded) -> adapts cleanly without clipping
+        rootTall.measure(MeasureSpec.makeMeasureSpec(800, MeasureSpec.EXACTLY), MeasureSpec.makeMeasureSpec(500, MeasureSpec.EXACTLY))
+        rootTall.layout(0, 0, 800, 500)
+        assertEquals(400, cardTall.measuredHeight)
+        assertEquals(190, scrollTall.measuredHeight) // 400 - 210 = 190
+        assertTrue(cardTall.top >= 60)
+        assertTrue(cardTall.bottom <= 460)
+    }
+
+    @Test
+    fun `branch chain rules support clickIf elseClickIf elseClick combinations`() {
+        val c1 = Card(type = "clickIf", snapId = "s1", ptA = PointRefs.rel("s1", "r1"))
+        val c2 = Card(type = "elseClickIf", snapId = "s2", ptA = PointRefs.rel("s2", "r2"), dragMode = true, ptB = PointRefs.rel("s2", "r2"), dur = 0)
+        val c3 = Card(type = "elseClick", ptA = PointRefs.abs("p1"), dragMode = true, ptB = PointRefs.abs("p2"), dur = 0)
+        val f = Flow(name = "分支测试", program = mutableListOf(c1, c2, c3))
+        val restored = Flow.fromJson(JSONObject(f.toJson().toString()))
+        assertEquals(3, restored.program.size)
+        assertEquals(300, restored.program[1].dur)
+        assertEquals(300, restored.program[2].dur)
+
+        // chainEnd spans clickIf + elseClickIf + elseClick atomically
+        assertEquals(3, CardRules.chainEnd(restored.program, 0))
+
+        // Insertion & removal rules
+        assertFalse(CardRules.removalOk(restored.program, 0))
+        assertTrue(CardRules.removalOk(restored.program, 1))
+        assertTrue(CardRules.removalOk(restored.program, 2))
+        assertTrue(CardRules.chainRemovalOk(restored.program, 0, 3))
+        assertFalse(CardRules.insertOk(restored.program, 1, Card(type = "tap")))
+        assertFalse(CardRules.insertOk(restored.program, 3, Card(type = "elseClickIf")))
+        assertTrue(CardRules.insertOk(restored.program, 2, Card(type = "elseClickIf")))
+
+        // Mixed if -> elseClickIf -> elseClick chain
+        val mixed = mutableListOf(Card(type = "if"), Card(type = "elseClickIf"), Card(type = "elseClick"))
+        assertEquals(3, CardRules.chainEnd(mixed, 0))
+        assertFalse(CardRules.removalOk(mixed, 0))
+        assertTrue(CardRules.insertOk(mutableListOf(Card(type = "if"), Card(type = "elif")), 2, Card(type = "elseClick")))
+        assertTrue(CardRules.insertOk(mutableListOf(Card(type = "clickIf")), 1, Card(type = "elif")))
+    }
+
+    @Test
+    fun `aim point scoping allows relative points only after prior detection in current branch or loop`() {
+        val f = Flow(
+            name = "瞄准点作用域",
+            points = mutableListOf(Point("p1", "绝对点A", 0.5f, 0.5f)),
+            snapshots = mutableListOf(
+                Snapshot(id = "s1", name = "弹窗1", file = "s1.png", rels = mutableListOf(RelPoint("r1", "瞄点1", 10f, 0f))),
+                Snapshot(id = "s2", name = "弹窗2", file = "s2.png", rels = mutableListOf(RelPoint("r2", "瞄点2", -10f, 0f)))
+            )
+        )
+
+        val relS1 = PointRefs.rel("s1", "r1")
+        val relS2 = PointRefs.rel("s2", "r2")
+
+        val tapBefore = Card(type = "tap", ptA = relS1)
+        val ifFoundS1 = Card(type = "if", snapId = "s1", notFound = false)
+        val tapInsideIf = Card(type = "tap", ptA = relS1)
+        val nestedWhile = Card(type = "while", snapId = "s2", notFound = false)
+        val tapInsideNestedWhile = Card(type = "tap", ptA = relS2)
+        ifFoundS1.body.addAll(listOf(tapInsideIf, nestedWhile))
+        nestedWhile.body.add(tapInsideNestedWhile)
+
+        val ifNotFoundS1 = Card(type = "if", snapId = "s1", notFound = true)
+        val tapInsideNotFound = Card(type = "tap", ptA = relS1)
+        ifNotFoundS1.body.add(tapInsideNotFound)
+
+        val clickIfSelf = Card(type = "clickIf", snapId = "s1", ptA = relS1)
+        val elseClickAfterClickIf = Card(type = "elseClick", ptA = relS1) // cannot use s1 when clickIf missed
+
+        val waitS2 = Card(type = "delayUntil", snapId = "s2", notFound = false)
+        val tapAfterWait = Card(type = "tap", ptA = relS2)
+        val outerAfterBranch = Card(type = "tap", ptA = relS1) // s1 was only inside if/clickIf, out of scope here
+
+        f.program = mutableListOf(
+            tapBefore,
+            ifFoundS1,
+            ifNotFoundS1,
+            clickIfSelf,
+            elseClickAfterClickIf,
+            outerAfterBranch,
+            waitS2,
+            tapAfterWait
+        )
+
+        assertEquals(emptySet<String>(), CardRules.availableDetectedSnapIds(f, tapBefore))
+        assertEquals(listOf("s1"), CardRules.outOfScopeRelSnapIds(f, tapBefore))
+
+        assertEquals(setOf("s1"), CardRules.availableDetectedSnapIds(f, tapInsideIf))
+        assertEquals(emptyList<String>(), CardRules.outOfScopeRelSnapIds(f, tapInsideIf))
+
+        assertEquals(setOf("s1", "s2"), CardRules.availableDetectedSnapIds(f, tapInsideNestedWhile))
+        assertEquals(emptySet<String>(), CardRules.availableDetectedSnapIds(f, tapInsideNotFound))
+        assertEquals(listOf("s1"), CardRules.outOfScopeRelSnapIds(f, tapInsideNotFound))
+
+        assertEquals(setOf("s1"), CardRules.availableDetectedSnapIds(f, clickIfSelf))
+        assertEquals(emptyList<String>(), CardRules.outOfScopeRelSnapIds(f, clickIfSelf))
+
+        // Failed if/clickIf branch must NOT leak its snapId into elseClick
+        assertEquals(emptySet<String>(), CardRules.availableDetectedSnapIds(f, elseClickAfterClickIf))
+        assertEquals(listOf("s1"), CardRules.outOfScopeRelSnapIds(f, elseClickAfterClickIf))
+
+        // outerAfterBranch is before waitS2 and after if/clickIf ended
+        assertEquals(emptySet<String>(), CardRules.availableDetectedSnapIds(f, outerAfterBranch))
+
+        // After delayUntil(s2), s2 is available to subsequent siblings
+        assertEquals(setOf("s2"), CardRules.availableDetectedSnapIds(f, tapAfterWait))
+        assertEquals(emptyList<String>(), CardRules.outOfScopeRelSnapIds(f, tapAfterWait))
+
+        // Scoped point options exclude undetected rel points & defaultCard never picks out-of-scope rel points
+        val unScopedOpts = PointRefs.scopedPoints(f, CardRules.availableDetectedSnapIds(f, tapBefore))
+        assertEquals(listOf(PointRefs.abs("p1")), unScopedOpts.map { it.ref })
+        val flowNoAbs = Flow(snapshots = f.snapshots)
+        val defaultOutTap = CardRules.defaultCard("tap", flowNoAbs, allowedSnapIds = emptySet())
+        assertEquals("", defaultOutTap.ptA)
+        val defaultInTap = CardRules.defaultCard("tap", flowNoAbs, allowedSnapIds = setOf("s1"))
+        assertEquals(relS1, defaultInTap.ptA)
+    }
+
+    @Test
+    fun `programming activity renders click if inline layout and new branch cards`() {
+        val ctx = context()
+        val store = FlowStore(ctx)
+        val flow = Flow(
+            name = "排版冒烟",
+            points = mutableListOf(Point("p1", "点A", 0.3f, 0.3f), Point("p2", "点B", 0.7f, 0.7f)),
+            snapshots = mutableListOf(
+                Snapshot(id = "s1", name = "确定框", file = "s1.png", rels = mutableListOf(RelPoint("r1", "确认", 0f, 0f)))
+            ),
+            program = mutableListOf(
+                Card(type = "clickIf", snapId = "s1", ptA = PointRefs.rel("s1", "r1")),
+                Card(type = "elseClickIf", snapId = "s1", ptA = PointRefs.abs("p1"), ptB = PointRefs.abs("p2"), dragMode = true),
+                Card(type = "elseClick", ptA = PointRefs.abs("p1")),
+                Card(type = "tap", ptA = PointRefs.rel("s1", "r1")) // out-of-scope warning
+            )
+        )
+        store.save(flow)
+
+        val act = Robolectric.buildActivity(ProgrammingActivity::class.java).setup().get()
+        val texts = collectTexts(act.window.decorView)
+        assertTrue(texts.contains("click"))
+        assertTrue(texts.contains("if 检测到"))
+        assertTrue(texts.contains("确定框"))
+        assertTrue(texts.contains("else drag"))
+        assertTrue(texts.contains("else click"))
+        assertTrue(texts.any { it.contains("瞄准点未在前文检测") })
+    }
+
+    private fun collectTexts(v: View): List<String> {
+        val out = ArrayList<String>()
+        if (v is TextView) out.add(v.text.toString())
+        if (v is ViewGroup) {
+            for (i in 0 until v.childCount) out.addAll(collectTexts(v.getChildAt(i)))
+        }
+        return out
+    }
 }
+
+
 
 
 

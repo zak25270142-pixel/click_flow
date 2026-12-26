@@ -6,6 +6,7 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.DashPathEffect
 import android.graphics.Paint
+import android.graphics.Path
 import android.graphics.PixelFormat
 import android.graphics.Rect
 import android.graphics.RectF
@@ -821,17 +822,18 @@ class EditOverlay(private val svc: ClickFlowService, private val store: FlowStor
         val pal = popupPalette()
         val d = svc.resources.displayMetrics.density
         fun px(v: Float) = (v * d + 0.5f).toInt()
+        val (swi, shi) = svc.displaySize()
         val opts = PointRefs.allPoints(flow).filter { opt ->
             val rel = PointRefs.parseRel(opt.ref)
             excludeSnap == null || rel == null || rel.first != excludeSnap
         }
         val root = FrameLayout(svc).apply {
             setBackgroundColor(pal.scrim)
+            setPadding(px(14f), px(36f), px(14f), px(20f))
             isClickable = true
             setOnClickListener { removePicker() }
         }
-        val card = LinearLayout(svc).apply {
-            orientation = LinearLayout.VERTICAL
+        val card = PopupCardLayout(svc, (shi * 0.72f).toInt()).apply {
             background = GradientDrawable().apply {
                 cornerRadius = px(18f).toFloat()
                 setColor(pal.cardBg)
@@ -884,7 +886,10 @@ class EditOverlay(private val svc: ClickFlowService, private val store: FlowStor
                 setPadding(0, px(14f), 0, px(10f))
             })
         } else {
-            val list = LinearLayout(svc).apply { orientation = LinearLayout.VERTICAL }
+            val list = LinearLayout(svc).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(0, px(4f), 0, px(6f))
+            }
             for (o in opts) {
                 list.addView(TextView(svc).apply {
                     text = o.label
@@ -906,16 +911,22 @@ class EditOverlay(private val svc: ClickFlowService, private val store: FlowStor
                     topMargin = px(7f)
                 })
             }
-            val sc = ScrollView(svc).apply { isFillViewport = false; isVerticalScrollBarEnabled = false; addView(list) }
-            val h = if (opts.size > 6) (svc.displaySize().second * 0.42f).toInt() else ViewGroup.LayoutParams.WRAP_CONTENT
-            card.addView(sc, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, h).apply {
-                topMargin = px(4f)
+            val sc = BoundedScrollView(svc, (shi * 0.50f).toInt()).apply {
+                isFillViewport = false
+                isVerticalScrollBarEnabled = true
+                addView(list)
+            }
+            card.scrollBody = sc
+            card.addView(sc, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = px(2f)
             })
         }
+        card.addView(View(svc).apply { setBackgroundColor(pal.divider) },
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, px(1f).coerceAtLeast(1)))
         val foot = LinearLayout(svc).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.END
-            setPadding(0, px(12f), 0, 0)
+            setPadding(0, px(10f), 0, 0)
         }
         foot.addView(TextView(svc).apply {
             text = "取消"
@@ -931,10 +942,8 @@ class EditOverlay(private val svc: ClickFlowService, private val store: FlowStor
             setOnClickListener { removePicker() }
         })
         card.addView(foot)
-        val cardW = (svc.resources.displayMetrics.widthPixels * 0.88f).toInt()
-        root.addView(card, FrameLayout.LayoutParams(cardW, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply {
-            topMargin = px(92f)
-        })
+        val cardW = min((swi * 0.90f).toInt(), px(460f))
+        root.addView(card, FrameLayout.LayoutParams(cardW, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER))
         try {
             wm.addView(root, panelLp())
             pickerPanel = root
@@ -949,15 +958,15 @@ class EditOverlay(private val svc: ClickFlowService, private val store: FlowStor
         val pal = popupPalette()
         val d = svc.resources.displayMetrics.density
         fun px(v: Float) = (v * d + 0.5f).toInt()
-        val (_, shi) = svc.displaySize()
+        val (swi, shi) = svc.displaySize()
 
         val root = FrameLayout(svc).apply {
             setBackgroundColor(pal.scrim)
+            setPadding(px(14f), px(36f), px(14f), px(20f))
             isClickable = true
             setOnClickListener { removeLib() }
         }
-        val card = LinearLayout(svc).apply {
-            orientation = LinearLayout.VERTICAL
+        val card = PopupCardLayout(svc, (shi * 0.76f).toInt()).apply {
             background = GradientDrawable().apply {
                 cornerRadius = px(18f).toFloat()
                 setColor(pal.cardBg)
@@ -1007,7 +1016,10 @@ class EditOverlay(private val svc: ClickFlowService, private val store: FlowStor
                 setPadding(0, px(14f), 0, px(14f))
             })
         } else {
-            val list = LinearLayout(svc).apply { orientation = LinearLayout.VERTICAL }
+            val list = LinearLayout(svc).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(0, px(2f), 0, px(4f))
+            }
             for (s in flow.snapshots.toList()) {
                 if (list.childCount > 0) {
                     list.addView(View(svc).apply { setBackgroundColor(pal.divider) },
@@ -1068,16 +1080,22 @@ class EditOverlay(private val svc: ClickFlowService, private val store: FlowStor
                 })
                 list.addView(row)
             }
-            val sc = ScrollView(svc).apply { isFillViewport = false; isVerticalScrollBarEnabled = false; addView(list) }
-            val h = if (flow.snapshots.size > 4) (shi * 0.45f).toInt() else ViewGroup.LayoutParams.WRAP_CONTENT
-            card.addView(sc, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, h).apply {
-                topMargin = px(4f)
+            val sc = BoundedScrollView(svc, (shi * 0.52f).toInt()).apply {
+                isFillViewport = false
+                isVerticalScrollBarEnabled = true
+                addView(list)
+            }
+            card.scrollBody = sc
+            card.addView(sc, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = px(2f)
             })
         }
+        card.addView(View(svc).apply { setBackgroundColor(pal.divider) },
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, px(1f).coerceAtLeast(1)))
         val foot = LinearLayout(svc).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.END
-            setPadding(0, px(12f), 0, 0)
+            setPadding(0, px(10f), 0, 0)
         }
         foot.addView(tv("关闭", 13f, pal.text, true).apply {
             setPadding(px(20f), px(8f), px(20f), px(8f))
@@ -1090,10 +1108,8 @@ class EditOverlay(private val svc: ClickFlowService, private val store: FlowStor
         })
         card.addView(foot)
 
-        val cardW = (svc.resources.displayMetrics.widthPixels * 0.9f).toInt()
-        root.addView(card, FrameLayout.LayoutParams(cardW, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply {
-            topMargin = px(72f)
-        })
+        val cardW = min((swi * 0.92f).toInt(), px(500f))
+        root.addView(card, FrameLayout.LayoutParams(cardW, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER))
         try {
             wm.addView(root, panelLp())
             libPanel = root
@@ -1116,26 +1132,31 @@ class EditOverlay(private val svc: ClickFlowService, private val store: FlowStor
 
         val root = FrameLayout(svc).apply {
             setBackgroundColor(pal.scrim)
+            setPadding(px(14f), px(36f), px(14f), px(20f))
             isClickable = true
         }
-        val card = LinearLayout(svc).apply {
-            orientation = LinearLayout.VERTICAL
+        val card = PopupCardLayout(svc, (shi * 0.78f).toInt()).apply {
             background = GradientDrawable().apply {
                 cornerRadius = px(18f).toFloat()
                 setColor(pal.cardBg)
                 setStroke(px(1.3f).coerceAtLeast(1), pal.cardStroke)
             }
-            setPadding(px(16f), px(14f), px(16f), px(14f))
+            setPadding(px(16f), px(14f), px(16f), px(12f))
             isClickable = true
             setOnClickListener { }
         }
-        val scroll = ScrollView(svc).apply { isFillViewport = false; isVerticalScrollBarEnabled = false }
-        scroll.addView(card, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
-        val cardW = (svc.resources.displayMetrics.widthPixels * 0.93f).toInt()
-        val cardH = (shi * 0.52f).toInt()
-        root.addView(scroll, FrameLayout.LayoutParams(cardW, cardH, Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply {
-            topMargin = px(28f)
-        })
+        val body = LinearLayout(svc).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, px(2f), 0, px(10f))
+        }
+        val scroll = BoundedScrollView(svc, (shi * 0.58f).toInt()).apply {
+            isFillViewport = false
+            isVerticalScrollBarEnabled = true
+            addView(body, ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        }
+        card.scrollBody = scroll
+        val cardW = min((swi * 0.93f).toInt(), px(520f))
+        root.addView(card, FrameLayout.LayoutParams(cardW, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER))
 
         fun tv(s: String, size: Float, color: Int, bold: Boolean = false): TextView =
             TextView(svc).apply {
@@ -1172,11 +1193,11 @@ class EditOverlay(private val svc: ClickFlowService, private val store: FlowStor
                     if (k > 0) marginStart = px(6f)
                 })
             }
-            card.addView(row)
+            body.addView(row)
             return eds
         }
 
-        // 标题行
+        // 标题行（固定在卡片顶部，不随表单滚走）
         val head = LinearLayout(svc).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -1204,7 +1225,7 @@ class EditOverlay(private val svc: ClickFlowService, private val store: FlowStor
         card.addView(View(svc).apply { setBackgroundColor(pal.divider) },
             LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, px(1f).coerceAtLeast(1)))
 
-        card.addView(tv("名称", 11.5f, pal.sub, true).apply { setPadding(0, px(10f), 0, px(3f)) })
+        body.addView(tv("名称", 11.5f, pal.sub, true).apply { setPadding(0, px(10f), 0, px(3f)) })
         val nameEt = EditText(svc).apply {
             setText(work.name)
             textSize = 14f
@@ -1218,13 +1239,13 @@ class EditOverlay(private val svc: ClickFlowService, private val store: FlowStor
             }
             setPadding(px(10f), px(8f), px(10f), px(8f))
         }
-        card.addView(nameEt)
+        body.addView(nameEt)
 
-        card.addView(tv("阈值（0.50 ~ 1.00）", 11.5f, pal.sub, true).apply { setPadding(0, px(8f), 0, px(3f)) })
+        body.addView(tv("阈值（0.50 ~ 1.00）", 11.5f, pal.sub, true).apply { setPadding(0, px(8f), 0, px(3f)) })
         val thrEt = makeEdit(String.format(Locale.US, "%.2f", work.threshold), true)
-        card.addView(thrEt)
+        body.addView(thrEt)
 
-        card.addView(tv("查找范围", 12.5f, pal.sub, true).apply { setPadding(0, px(12f), 0, px(2f)) })
+        body.addView(tv("查找范围", 12.5f, pal.sub, true).apply { setPadding(0, px(12f), 0, px(2f)) })
         val swRoi = Switch(svc).apply {
             text = "绑定两点（关闭 = 定死在拍快照时的框）"
             textSize = 12.5f
@@ -1232,7 +1253,7 @@ class EditOverlay(private val svc: ClickFlowService, private val store: FlowStor
             isChecked = work.roiBound
             setPadding(0, px(4f), 0, px(2f))
         }
-        card.addView(swRoi)
+        body.addView(swRoi)
 
         val fixX = Math.round(work.rx * sw).coerceIn(0, (swi - 1).coerceAtLeast(0))
         val fixY = Math.round(work.ry * sh).coerceIn(0, (shi - 1).coerceAtLeast(0))
@@ -1265,18 +1286,18 @@ class EditOverlay(private val svc: ClickFlowService, private val store: FlowStor
                 btnB.text = bindText(false)
             }
         }
-        card.addView(btnA, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+        body.addView(btnA, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
             topMargin = px(6f)
         })
-        card.addView(btnB, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+        body.addView(btnB, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
             topMargin = px(6f)
         })
 
-        card.addView(tv("相对坐标点（偏移 = 相对快照中心的 px）", 12.5f, pal.sub, true).apply {
+        body.addView(tv("相对坐标点（偏移 = 相对快照中心的 px）", 12.5f, pal.sub, true).apply {
             setPadding(0, px(12f), 0, px(2f))
         })
         val relList = LinearLayout(svc).apply { orientation = LinearLayout.VERTICAL }
-        card.addView(relList)
+        body.addView(relList)
 
         var rebuildRels: () -> Unit = {}
 
@@ -1357,7 +1378,7 @@ class EditOverlay(private val svc: ClickFlowService, private val store: FlowStor
             }
         }
         rebuildRels()
-        card.addView(tv("＋ 添加相对坐标点", 12.5f, pal.choiceFg, true).apply {
+        body.addView(tv("＋ 添加相对坐标点", 12.5f, pal.choiceFg, true).apply {
             gravity = Gravity.CENTER
             setPadding(0, px(9f), 0, px(9f))
             background = GradientDrawable().apply {
@@ -1379,10 +1400,14 @@ class EditOverlay(private val svc: ClickFlowService, private val store: FlowStor
         swRoi.setOnCheckedChangeListener { _, _ -> syncEnabled() }
         syncEnabled()
 
+        card.addView(scroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        card.addView(View(svc).apply { setBackgroundColor(pal.divider) },
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, px(1f).coerceAtLeast(1)))
+
         val foot = LinearLayout(svc).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.END
-            setPadding(0, px(14f), 0, 0)
+            setPadding(0, px(10f), 0, 0)
         }
         foot.addView(tv("关闭", 13.5f, pal.text, true).apply {
             setPadding(px(16f), px(9f), px(16f), px(9f))
@@ -1493,32 +1518,36 @@ class EditOverlay(private val svc: ClickFlowService, private val store: FlowStor
         val pal = popupPalette()
         val d = svc.resources.displayMetrics.density
         fun px(v: Float) = (v * d + 0.5f).toInt()
+        val (swi, shi) = svc.displaySize()
 
         val root = FrameLayout(svc).apply {
             setBackgroundColor(pal.scrim)
+            setPadding(px(14f), px(36f), px(14f), px(20f))
             isClickable = true
             setOnClickListener { closeInputDialog() }
         }
-        val card = LinearLayout(svc).apply {
-            orientation = LinearLayout.VERTICAL
+        val card = PopupCardLayout(svc, (shi * 0.78f).toInt()).apply {
             background = GradientDrawable().apply {
                 cornerRadius = px(18f).toFloat()
                 setColor(pal.cardBg)
                 setStroke(px(1.3f).coerceAtLeast(1), pal.cardStroke)
             }
-            setPadding(px(16f), px(14f), px(16f), px(14f))
+            setPadding(px(16f), px(14f), px(16f), px(12f))
             isClickable = true
             setOnClickListener { }
         }
-        val dialogScroll = ScrollView(svc).apply {
-            isFillViewport = false
-            isVerticalScrollBarEnabled = false
-            addView(card, ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        val body = LinearLayout(svc).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, px(2f), 0, px(12f))
         }
-        root.addView(dialogScroll, FrameLayout.LayoutParams((svc.resources.displayMetrics.widthPixels * 0.9f).toInt(), ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply {
-            topMargin = px(64f)
-            bottomMargin = px(24f)
-        })
+        val dialogScroll = BoundedScrollView(svc, (shi * 0.56f).toInt()).apply {
+            isFillViewport = false
+            isVerticalScrollBarEnabled = true
+            addView(body, ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        }
+        card.scrollBody = dialogScroll
+        val cardW = min((swi * 0.91f).toInt(), px(500f))
+        root.addView(card, FrameLayout.LayoutParams(cardW, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER))
 
         val head = LinearLayout(svc).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -1556,7 +1585,7 @@ class EditOverlay(private val svc: ClickFlowService, private val store: FlowStor
         card.addView(View(svc).apply { setBackgroundColor(pal.divider) },
             LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, px(1f).coerceAtLeast(1)))
         if (!message.isNullOrBlank()) {
-            card.addView(TextView(svc).apply {
+            body.addView(TextView(svc).apply {
                 text = message
                 textSize = 12f
                 setTextColor(pal.muted)
@@ -1567,7 +1596,7 @@ class EditOverlay(private val svc: ClickFlowService, private val store: FlowStor
         if (!previewFile.isNullOrBlank()) {
             val bmp = store.loadSnapshot(previewFile)
             if (bmp != null) {
-                card.addView(ImageView(svc).apply {
+                body.addView(ImageView(svc).apply {
                     scaleType = ImageView.ScaleType.FIT_CENTER
                     setImageBitmap(bmp)
                     background = GradientDrawable().apply {
@@ -1626,11 +1655,11 @@ class EditOverlay(private val svc: ClickFlowService, private val store: FlowStor
                 })
                 i++
             }
-            card.addView(row)
+            body.addView(row)
         }
 
         if (choices.isNotEmpty()) {
-            card.addView(TextView(svc).apply {
+            body.addView(TextView(svc).apply {
                 text = "或覆盖已有存档"
                 textSize = 12f
                 setTextColor(pal.muted)
@@ -1639,7 +1668,7 @@ class EditOverlay(private val svc: ClickFlowService, private val store: FlowStor
                 setPadding(px(2f), px(12f), 0, px(4f))
             })
             for ((label, action) in choices) {
-                card.addView(TextView(svc).apply {
+                body.addView(TextView(svc).apply {
                     text = label
                     textSize = 13f
                     setTextColor(pal.choiceFg)
@@ -1661,10 +1690,14 @@ class EditOverlay(private val svc: ClickFlowService, private val store: FlowStor
             }
         }
 
+        card.addView(dialogScroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        card.addView(View(svc).apply { setBackgroundColor(pal.divider) },
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, px(1f).coerceAtLeast(1)))
+
         val foot = LinearLayout(svc).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.END
-            setPadding(0, px(16f), 0, 0)
+            setPadding(0, px(10f), 0, 0)
         }
         for ((ai, act) in leadingActions.withIndex()) {
             foot.addView(TextView(svc).apply {
@@ -1725,14 +1758,7 @@ class EditOverlay(private val svc: ClickFlowService, private val store: FlowStor
         })
         card.addView(foot)
 
-        val lp = WindowManager.LayoutParams(
-            WindowManager.LayoutParams.MATCH_PARENT,
-            WindowManager.LayoutParams.MATCH_PARENT,
-            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
-            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
-            PixelFormat.TRANSLUCENT
-        )
-        lp.gravity = Gravity.TOP or Gravity.START
+        val lp = panelLp(adjustResize = true)
         lp.softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE or
             WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE
         try {
@@ -2242,6 +2268,33 @@ class EditLayerView(
     private var downTime = 0L
     private var lastX = 0f
     private var lastY = 0f
+    private var fwdMoved = false
+    private var fwdClearedSelection = false
+    private val fwdSamples = ArrayList<ClickFlowService.TouchSample>(64)
+    private val fwdDrawPath = Path()
+    private val fwdTrailHalo = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        color = 0xAA0B1118.toInt()
+        strokeWidth = 4.6f * dp
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
+    }
+    private val fwdTrailLine = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        color = 0xD860A5FA.toInt()
+        strokeWidth = 2.4f * dp
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
+        pathEffect = DashPathEffect(floatArrayOf(6f * dp, 4f * dp), 0f)
+    }
+    private val fwdDotHalo = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+        color = 0xBB0B1118.toInt()
+    }
+    private val fwdDotFill = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+        color = 0xEE3B82F6.toInt()
+    }
     private val slopPx = ViewConfiguration.get(context).scaledTouchSlop
     private val loc = IntArray(2)
     private val art = MarkerArt(resources.displayMetrics.density)
@@ -2345,6 +2398,20 @@ class EditLayerView(
                 10.5f,
                 0xCCFB923C.toInt()
             )
+        }
+        if (fwdTracking && fwdMoved && fwdSamples.size >= 2) {
+            fwdDrawPath.rewind()
+            fwdDrawPath.moveTo(fwdSamples[0].x, fwdSamples[0].y)
+            for (k in 1 until fwdSamples.size) {
+                fwdDrawPath.lineTo(fwdSamples[k].x, fwdSamples[k].y)
+            }
+            canvas.drawPath(fwdDrawPath, fwdTrailHalo)
+            canvas.drawPath(fwdDrawPath, fwdTrailLine)
+            val tail = fwdSamples.last()
+            canvas.drawCircle(fwdSamples[0].x, fwdSamples[0].y, 6f * dp, fwdDotHalo)
+            canvas.drawCircle(fwdSamples[0].x, fwdSamples[0].y, 4f * dp, fwdDotFill)
+            canvas.drawCircle(tail.x, tail.y, 10f * dp, fwdDotHalo)
+            canvas.drawCircle(tail.x, tail.y, 7.5f * dp, fwdDotFill)
         }
         canvas.restore()
     }
@@ -2530,20 +2597,33 @@ class EditLayerView(
                         return true
                     }
                 }
-                if (selectedPointId != null || selectedRelId != null) {
+                val hadSelection = selectedPointId != null || selectedRelId != null
+                if (hadSelection) {
                     selectedPointId = null
                     selectedRelId = null
                     invalidate()
-                    return true
                 }
                 fwdTracking = true
+                fwdMoved = false
+                fwdClearedSelection = hadSelection
                 downX = x; downY = y; lastX = x; lastY = y
                 downTime = SystemClock.uptimeMillis()
+                fwdSamples.clear()
+                fwdSamples.add(ClickFlowService.TouchSample(x, y, downTime))
                 return true
             }
 
             MotionEvent.ACTION_MOVE -> {
-                if (fwdTracking) { lastX = x; lastY = y; return true }
+                if (fwdTracking) {
+                    val now = SystemClock.uptimeMillis()
+                    if (!fwdMoved && dist(x, y, downX, downY) > slopPx) fwdMoved = true
+                    if (dist(x, y, lastX, lastY) >= 2f) {
+                        fwdSamples.add(ClickFlowService.TouchSample(x, y, now))
+                        lastX = x; lastY = y
+                    }
+                    if (fwdMoved) invalidate()
+                    return true
+                }
                 if (mode == 0) return true
                 if (!moved && Math.hypot((x - downX).toDouble(), (y - downY).toDouble()) > slopPx) moved = true
                 if (!moved) return true
@@ -2618,10 +2698,24 @@ class EditLayerView(
 
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                 if (fwdTracking) {
+                    val wasMoved = fwdMoved
+                    val hadSel = fwdClearedSelection
                     fwdTracking = false
-                    if (e.actionMasked == MotionEvent.ACTION_UP) {
-                        val dur = (SystemClock.uptimeMillis() - downTime).coerceIn(40L, 1500L)
-                        svc.dispatchTouch(downX, downY, lastX, lastY, dur)
+                    fwdMoved = false
+                    fwdClearedSelection = false
+                    val upTime = SystemClock.uptimeMillis()
+                    if (e.actionMasked == MotionEvent.ACTION_UP && (!hadSel || wasMoved)) {
+                        val tail = fwdSamples.lastOrNull()
+                        if (tail == null || tail.x != x || tail.y != y || upTime > tail.tMs) {
+                            fwdSamples.add(ClickFlowService.TouchSample(x, y, upTime))
+                        }
+                        val snapshot = fwdSamples.toList()
+                        fwdSamples.clear()
+                        invalidate()
+                        svc.dispatchForwardedGesture(snapshot, wasMoved)
+                    } else {
+                        fwdSamples.clear()
+                        invalidate()
                     }
                     return true
                 }
@@ -2661,4 +2755,62 @@ class EditLayerView(
     }
 
     private var corner = 0
+}
+
+/** 根据可用空间与最大高度自动封顶的内部滚动容器：内容短时贴合内容高度，溢出时平滑滚动 */
+internal class BoundedScrollView(context: Context, var maxScrollH: Int) : ScrollView(context) {
+    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+        val hMode = MeasureSpec.getMode(heightMeasureSpec)
+        val hSize = MeasureSpec.getSize(heightMeasureSpec)
+        val cap = when (hMode) {
+            MeasureSpec.AT_MOST, MeasureSpec.EXACTLY -> min(maxScrollH, hSize)
+            else -> maxScrollH
+        }.coerceAtLeast(1)
+        super.onMeasure(widthMeasureSpec, MeasureSpec.makeMeasureSpec(cap, MeasureSpec.AT_MOST))
+    }
+}
+
+/** 弹窗卡片容器：固定头部与底部按钮栏，仅中间 BoundedScrollView 滚动，杜绝圆角和标题/按钮被截断 */
+internal class PopupCardLayout(
+    context: Context,
+    private val maxCardH: Int
+) : LinearLayout(context) {
+    var scrollBody: BoundedScrollView? = null
+
+    init {
+        orientation = VERTICAL
+    }
+
+    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+        val hMode = MeasureSpec.getMode(heightMeasureSpec)
+        val hSize = MeasureSpec.getSize(heightMeasureSpec)
+        val limitH = if (hMode == MeasureSpec.UNSPECIFIED) maxCardH else min(maxCardH, hSize)
+        val sb = scrollBody
+        if (sb != null && sb.parent === this) {
+            var fixedH = paddingTop + paddingBottom
+            for (i in 0 until childCount) {
+                val c = getChildAt(i)
+                if (c === sb || c.visibility == GONE) continue
+                val lp = c.layoutParams as LayoutParams
+                val cwSpec = getChildMeasureSpec(
+                    widthMeasureSpec,
+                    paddingLeft + paddingRight + lp.leftMargin + lp.rightMargin,
+                    lp.width
+                )
+                val chSpec = getChildMeasureSpec(
+                    MeasureSpec.makeMeasureSpec(limitH, MeasureSpec.AT_MOST),
+                    0,
+                    lp.height
+                )
+                c.measure(cwSpec, chSpec)
+                fixedH += c.measuredHeight + lp.topMargin + lp.bottomMargin
+            }
+            val sbLp = sb.layoutParams as LayoutParams
+            sb.maxScrollH = (limitH - fixedH - sbLp.topMargin - sbLp.bottomMargin).coerceAtLeast(1)
+        }
+        super.onMeasure(
+            widthMeasureSpec,
+            MeasureSpec.makeMeasureSpec(limitH.coerceAtLeast(1), MeasureSpec.AT_MOST)
+        )
+    }
 }

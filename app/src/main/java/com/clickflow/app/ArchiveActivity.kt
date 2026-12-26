@@ -520,7 +520,9 @@ class ArchiveActivity : AppCompatActivity() {
 
     private fun saveAsDialog() {
         val cur = store.load()
-        val saves = try { store.listSaves().filter { it.key != FlowStore.AUTO_KEY } } catch (_: Throwable) { emptyList() }
+        val saves = try {
+            store.listSaves().filter { it.key != FlowStore.AUTO_KEY && it.key != FlowStore.PRE_FUNC_KEY }
+        } catch (_: Throwable) { emptyList() }
         val cardBg = getColor(R.color.cf_surface)
         val cardBorder = getColor(R.color.cf_divider)
         val divCol = getColor(R.color.cf_divider_soft)

@@ -129,7 +129,9 @@ data class Snapshot(
  *  - drag：拖动 ptA → ptB；dur=滑动时长 ms(≥1)
  *  - path：连续轨迹拖动 ptPath[0→1→…]；dur=总滑动时长 ms(≥1)
  *  - multiTap：紫色连点；对 ptA 连续点击 repeatCount 次，每次间隔 intervalMs，可选期间是否阻塞
- *  - clickIf：橙色快捷条件点击/拖动；检测到 snapId 后自动对相对坐标点（或普通点）执行单击或拖动
+ *  - clickIf：橙色快捷条件点击/拖动；click [A] if 检测到 [xxx]
+ *  - elseClickIf：橙色分支链条件点击/拖动；else click [A] if 检测到 [xxx]
+ *  - elseClick：橙色分支链兜底点击/拖动；else click [A]
  *  - func：全局子流程调用；调用 FuncStore 中的 funcId（所有脚本共用）
  *  - if / elif：条件 = 检测到/未检测到 快照 snapId；thresholdOverride(0=用快照阈值)；body=唯一卡槽
  *  - else：body=唯一卡槽（同层紧跟 if/elif 组成分支链）
@@ -204,7 +206,11 @@ data class Card(
                 val ref = pa.optString(i, "")
                 if (ref.isNotEmpty()) c.ptPath.add(ref)
             }
-            if (c.dur < 1) c.dur = if (c.type == "drag" || c.type == "path" || (c.type == "clickIf" && c.dragMode)) 300 else 40
+            if (c.dur < 1) {
+                val isDragLike = c.type == "drag" || c.type == "path" ||
+                    ((c.type == "clickIf" || c.type == "elseClickIf" || c.type == "elseClick") && c.dragMode)
+                c.dur = if (isDragLike) 300 else 40
+            }
             val arr = o.optJSONArray("body")
             if (arr != null) for (i in 0 until arr.length()) c.body.add(fromJson(arr.getJSONObject(i)))
             return c
@@ -350,13 +356,40 @@ object PointRefs {
 
     data class Option(val ref: String, val label: String)
 
-    /** 所有可引用的坐标点（绝对 + 各快照的相对点） */
-    fun allPoints(flow: Flow): List<Option> {
-        val out = ArrayList<Option>()
-        for (p in flow.points) {
+    /** 仅绝对坐标点（普通点） */
+    fun absPoints(flow: Flow): List<Option> =
+        flow.points.map { p ->
             val nm = p.name.takeIf { it.isNotBlank() } ?: p.id
-            out.add(Option(abs(p.id), "「$nm」（绝对）"))
+            Option(abs(p.id), "「$nm」（绝对）")
         }
+
+    /** 仅返回绝对点 + 已在当前分支/循环前文检测到的快照瞄准点 */
+    fun scopedPoints(flow: Flow, allowedSnapIds: Set<String>): List<Option> {
+        val out = ArrayList<Option>(absPoints(flow))
+        if (allowedSnapIds.isNotEmpty()) {
+            for (s in flow.snapshots) {
+                if (s.id !in allowedSnapIds) continue
+                val sn = s.name.takeIf { it.isNotBlank() } ?: s.id
+                for (rp in s.rels) {
+                    val nm = rp.name.takeIf { it.isNotBlank() } ?: rp.id
+                    out.add(Option(rel(s.id, rp.id), "「$nm」（瞄准点·$sn）"))
+                }
+            }
+        }
+        return out
+    }
+
+    /** 校验某坐标点引用在给定已检测快照集合下是否合法可用 */
+    fun isAllowedInScope(ref: String, allowedSnapIds: Set<String>): Boolean {
+        if (ref.isBlank()) return false
+        if (parseAbs(ref) != null) return true
+        val rel = parseRel(ref) ?: return false
+        return rel.first in allowedSnapIds
+    }
+
+    /** 所有可引用的坐标点（绝对 + 各快照的瞄准点，供采集层配置查找范围等非分支语境使用） */
+    fun allPoints(flow: Flow): List<Option> {
+        val out = ArrayList<Option>(absPoints(flow))
         for (s in flow.snapshots) {
             val sn = s.name.takeIf { it.isNotBlank() } ?: s.id
             for (rp in s.rels) {
@@ -387,7 +420,7 @@ class FlowStore(private val ctx: Context) {
 
     companion object {
         const val AUTO_KEY = "_autobackup"
-        private const val PRE_FUNC_KEY = "_prefunc"
+        const val PRE_FUNC_KEY = "_prefunc"
 
         /** 工作流程被整体替换（读档 / 新建 / 另存为 / 切换 func）时 +1，已打开的编程页据此重新载入 */
         @Volatile
@@ -486,9 +519,9 @@ class FlowStore(private val ctx: Context) {
     fun newBlankWorking() {
         try {
             if (editingFuncId != null) {
-                save(load())
-                setEditingFunc(null)
+                exitFuncEditing()
             }
+            File(savesDir, PRE_FUNC_KEY).deleteRecursively()
             setActive(null)
             dir.deleteRecursively()
             generation++
@@ -503,7 +536,7 @@ class FlowStore(private val ctx: Context) {
         val dirs = savesDir.listFiles() ?: return out
         for (d in dirs) {
             if (!d.isDirectory) continue
-            if (d.name.endsWith(".tmp") || d.name.endsWith(".bak")) continue
+            if (d.name == PRE_FUNC_KEY || d.name.endsWith(".tmp") || d.name.endsWith(".bak")) continue
             val f = File(d, "flow.json")
             if (!f.exists()) continue
             try {
@@ -549,7 +582,7 @@ class FlowStore(private val ctx: Context) {
     }
 
     fun overwriteArchive(key: String): Boolean {
-        if (key == AUTO_KEY) return false
+        if (key == AUTO_KEY || key == PRE_FUNC_KEY) return false
         val f = File(File(savesDir, key), "flow.json")
         if (!f.exists()) return false
         return try {
@@ -593,7 +626,7 @@ class FlowStore(private val ctx: Context) {
 
     fun saveToActive(): Boolean {
         val k = activeKey ?: return false
-        if (k == AUTO_KEY) return false
+        if (k == AUTO_KEY || k == PRE_FUNC_KEY) return false
         return writeArchive(k, load())
     }
 
@@ -636,18 +669,34 @@ class FlowStore(private val ctx: Context) {
         }
     }
 
-    fun loadArchive(key: String): Boolean {
+    fun loadArchive(key: String, backupCurrent: Boolean = true): Boolean {
         val d = File(savesDir, key)
         val srcFlow = File(d, "flow.json")
         if (!srcFlow.exists()) return false
         return try {
-            if (editingFuncId != null) {
+            val wasEditingFunc = editingFuncId != null
+            if (wasEditingFunc) {
                 save(load())
                 setEditingFunc(null)
             }
-            val cur = load()
-            if (key != AUTO_KEY && key != PRE_FUNC_KEY && (cur.points.isNotEmpty() || cur.snapshots.isNotEmpty() || cur.program.isNotEmpty())) {
-                writeArchive(AUTO_KEY, cur)
+            val preFuncDir = File(savesDir, PRE_FUNC_KEY)
+            if (wasEditingFunc) {
+                if (key != AUTO_KEY && key != PRE_FUNC_KEY && File(preFuncDir, "flow.json").exists()) {
+                    val preFlow = try {
+                        Flow.fromJson(JSONObject(File(preFuncDir, "flow.json").readText(Charsets.UTF_8)))
+                    } catch (_: Throwable) {
+                        null
+                    }
+                    if (preFlow != null && (preFlow.points.isNotEmpty() || preFlow.snapshots.isNotEmpty() || preFlow.program.isNotEmpty())) {
+                        writeBundle(File(savesDir, AUTO_KEY), preFlow, File(preFuncDir, "img"))
+                    }
+                }
+                if (key != PRE_FUNC_KEY) preFuncDir.deleteRecursively()
+            } else if (backupCurrent) {
+                val cur = load()
+                if (key != AUTO_KEY && key != PRE_FUNC_KEY && (cur.points.isNotEmpty() || cur.snapshots.isNotEmpty() || cur.program.isNotEmpty())) {
+                    writeArchive(AUTO_KEY, cur)
+                }
             }
             imgDir.mkdirs()
             imgDir.listFiles()?.forEach { it.deleteRecursively() }
@@ -774,9 +823,7 @@ class FlowStore(private val ctx: Context) {
     fun deleteFunc(id: String): Boolean {
         if (!isSafeKey(id)) return false
         if (editingFuncId == id) {
-            setEditingFunc(null)
-            dir.deleteRecursively()
-            generation++
+            restorePreFuncWorking(saveCurrentFunc = false)
         }
         return try {
             funcDir(id).deleteRecursively()
@@ -816,21 +863,29 @@ class FlowStore(private val ctx: Context) {
         }
     }
 
-    /** 结束 func 的悬浮编辑，保存回 FuncStore 并恢复进入前的脚本工作区 */
-    fun exitFuncEditing(): Boolean {
+    private fun restorePreFuncWorking(saveCurrentFunc: Boolean): Boolean {
         val fid = editingFuncId ?: return false
-        val cur = load()
-        writeBundle(funcDir(fid), cur, imgDir)
+        if (saveCurrentFunc) {
+            val cur = load()
+            writeBundle(funcDir(fid), cur, imgDir)
+        }
         val prevKey = prefs.getString("prev_active_key", null)
         setEditingFunc(null)
+        val preFuncDir = File(savesDir, PRE_FUNC_KEY)
         val restored = when {
-            prevKey != null && File(File(savesDir, prevKey), "flow.json").exists() -> loadArchive(prevKey)
-            File(File(savesDir, PRE_FUNC_KEY), "flow.json").exists() -> {
-                val ok = loadArchive(PRE_FUNC_KEY)
-                File(savesDir, PRE_FUNC_KEY).deleteRecursively()
+            prevKey != null && prevKey != PRE_FUNC_KEY && File(File(savesDir, prevKey), "flow.json").exists() -> {
+                val ok = loadArchive(prevKey, backupCurrent = false)
+                preFuncDir.deleteRecursively()
+                ok
+            }
+            File(preFuncDir, "flow.json").exists() -> {
+                val ok = loadArchive(PRE_FUNC_KEY, backupCurrent = false)
+                preFuncDir.deleteRecursively()
                 ok
             }
             else -> {
+                preFuncDir.deleteRecursively()
+                setActive(null)
                 dir.deleteRecursively()
                 generation++
                 true
@@ -838,6 +893,9 @@ class FlowStore(private val ctx: Context) {
         }
         return restored
     }
+
+    /** 结束 func 的悬浮编辑，保存回 FuncStore 并恢复进入前的脚本工作区 */
+    fun exitFuncEditing(): Boolean = restorePreFuncWorking(saveCurrentFunc = true)
 
     /** 校验在 callerFuncId 中调用 targetFuncId 是否会形成递归闭环 */
     fun wouldCreateFuncCycle(callerFuncId: String, targetFuncId: String): Boolean {

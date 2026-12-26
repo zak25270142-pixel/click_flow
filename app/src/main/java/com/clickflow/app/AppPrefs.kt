@@ -23,11 +23,8 @@ object AppPrefs {
     private const val KEY_TAP_BLOCK = "def_tap_blocking"
 
     private const val KEY_DRAG_DUR = "def_drag_dur"
-    private const val KEY_DRAG_JIT = "def_drag_jitter"
-    private const val KEY_DRAG_BLOCK = "def_drag_blocking"
 
     private const val KEY_DELAY_MS = "def_delay_ms"
-    private const val KEY_DELAY_JIT = "def_delay_jitter"
 
     private const val KEY_UNTIL_MAX = "def_until_max_ms"
     private const val KEY_UNTIL_INT = "def_until_interval_ms"
@@ -88,10 +85,7 @@ object AppPrefs {
         val tapJitter: Int = 0,
         val tapBlocking: Boolean = true,
         val dragDur: Int = 300,
-        val dragJitter: Int = 0,
-        val dragBlocking: Boolean = true,
         val delayMs: Int = 500,
-        val delayJitter: Int = 0,
         val untilMaxMs: Int = 0,
         val untilIntervalMs: Int = 200,
         val whileMaxRounds: Int = 0,
@@ -109,10 +103,7 @@ object AppPrefs {
             tapJitter = p.getInt(KEY_TAP_JIT, 0).coerceAtLeast(0),
             tapBlocking = p.getBoolean(KEY_TAP_BLOCK, true),
             dragDur = p.getInt(KEY_DRAG_DUR, 300).coerceAtLeast(1),
-            dragJitter = p.getInt(KEY_DRAG_JIT, 0).coerceAtLeast(0),
-            dragBlocking = p.getBoolean(KEY_DRAG_BLOCK, true),
             delayMs = p.getInt(KEY_DELAY_MS, 500).coerceAtLeast(0),
-            delayJitter = p.getInt(KEY_DELAY_JIT, 0).coerceAtLeast(0),
             untilMaxMs = p.getInt(KEY_UNTIL_MAX, 0).coerceAtLeast(0),
             untilIntervalMs = p.getInt(KEY_UNTIL_INT, 200).coerceAtLeast(1),
             whileMaxRounds = p.getInt(KEY_WHILE_ROUNDS, 0).coerceAtLeast(0),
@@ -130,10 +121,7 @@ object AppPrefs {
             .putInt(KEY_TAP_JIT, d.tapJitter.coerceAtLeast(0))
             .putBoolean(KEY_TAP_BLOCK, d.tapBlocking)
             .putInt(KEY_DRAG_DUR, d.dragDur.coerceAtLeast(1))
-            .putInt(KEY_DRAG_JIT, d.dragJitter.coerceAtLeast(0))
-            .putBoolean(KEY_DRAG_BLOCK, d.dragBlocking)
             .putInt(KEY_DELAY_MS, d.delayMs.coerceAtLeast(0))
-            .putInt(KEY_DELAY_JIT, d.delayJitter.coerceAtLeast(0))
             .putInt(KEY_UNTIL_MAX, d.untilMaxMs.coerceAtLeast(0))
             .putInt(KEY_UNTIL_INT, d.untilIntervalMs.coerceAtLeast(1))
             .putInt(KEY_WHILE_ROUNDS, d.whileMaxRounds.coerceAtLeast(0))
