@@ -166,4 +166,135 @@ class ProjectionGrabber(private val ctx: Context) {
         full.recycle()
         return cropped
     }
+
+    data class BurstResult(
+        val frames: List<Bitmap>,
+        val screenWidth: Int,
+        val screenHeight: Int,
+        val cropRect: android.graphics.Rect
+    )
+
+    /**
+     * 实时流式连拍：给 ImageReader 挂载帧回调，在 durationMs 内按帧率持续采集并仅裁剪采样框区域，
+     * 避免为每帧分配整屏位图（30 张小图内存占用极低）。调用方应在后台线程执行。
+     */
+    fun grabBurst(
+        rectNorm: android.graphics.RectF,
+        durationMs: Long = 1000L,
+        maxFrames: Int = 30,
+        minIntervalMs: Long = 28L,
+        onProgress: ((Int) -> Unit)? = null
+    ): BurstResult? {
+        val (r, ht, sw, sh) = synchronized(lock) {
+            val ir = reader ?: return null
+            val t = thread ?: return null
+            Tuple4(ir, t, width, height)
+        }
+        if (sw <= 0 || sh <= 0) return null
+        val left = Math.round(rectNorm.left * sw).coerceIn(0, sw - 1)
+        val top = Math.round(rectNorm.top * sh).coerceIn(0, sh - 1)
+        val right = Math.round(rectNorm.right * sw).coerceIn(left + 1, sw)
+        val bottom = Math.round(rectNorm.bottom * sh).coerceIn(top + 1, sh)
+        val cropRect = android.graphics.Rect(left, top, right, bottom)
+        val frames = ArrayList<Bitmap>(maxFrames.coerceAtLeast(1))
+        val frameLock = Any()
+        val done = java.util.concurrent.CountDownLatch(1)
+        val finished = java.util.concurrent.atomic.AtomicBoolean(false)
+        val cap = maxFrames.coerceIn(1, 60)
+        var lastAt = 0L
+        val listenerHandler = Handler(ht.looper)
+
+        fun collectOne() {
+            var img: Image? = null
+            try {
+                img = r.acquireLatestImage()
+            } catch (_: Throwable) {
+                img = null
+            }
+            if (img == null) return
+            try {
+                val now = android.os.SystemClock.uptimeMillis()
+                val shouldTake = synchronized(frameLock) {
+                    !finished.get() && frames.size < cap && (frames.isEmpty() || now - lastAt >= minIntervalMs)
+                }
+                if (!shouldTake) return
+                val bmp = toBitmapCropped(img, cropRect)
+                val count = synchronized(frameLock) {
+                    if (finished.get() || frames.size >= cap) {
+                        bmp.recycle()
+                        frames.size
+                    } else {
+                        frames.add(bmp)
+                        lastAt = now
+                        frames.size
+                    }
+                }
+                onProgress?.invoke(count)
+                if (count >= cap && finished.compareAndSet(false, true)) {
+                    done.countDown()
+                }
+            } catch (t: Throwable) {
+                error = "连拍取帧失败: ${t.message}"
+            } finally {
+                try { img.close() } catch (_: Throwable) {}
+            }
+        }
+
+        try {
+            r.setOnImageAvailableListener({ collectOne() }, listenerHandler)
+            // 立即尝试抓取当前已有帧，避免静止页面等待超时
+            listenerHandler.post { collectOne() }
+            done.await(durationMs.coerceIn(200L, 5000L), java.util.concurrent.TimeUnit.MILLISECONDS)
+            finished.set(true)
+        } catch (_: InterruptedException) {
+            finished.set(true)
+        } finally {
+            try { r.setOnImageAvailableListener(null, null) } catch (_: Throwable) {}
+        }
+
+        val out = synchronized(frameLock) { frames.toList() }
+        if (out.isEmpty()) {
+            // 若屏幕完全静止导致回调没触发，补抓一帧兜底
+            val single = grab(waitMs = 350L) ?: return null
+            val cropped = try {
+                Bitmap.createBitmap(single, cropRect.left, cropRect.top, cropRect.width(), cropRect.height())
+            } finally {
+                try { single.recycle() } catch (_: Throwable) {}
+            }
+            return BurstResult(listOf(cropped), sw, sh, cropRect)
+        }
+        return BurstResult(out, sw, sh, cropRect)
+    }
+
+    private data class Tuple4<A, B, C, D>(val a: A, val b: B, val c: C, val d: D)
+
+    private fun toBitmapCropped(img: Image, rect: android.graphics.Rect): Bitmap {
+        val plane = img.planes[0]
+        val pixelStride = plane.pixelStride
+        val rowStride = plane.rowStride
+        val buf = plane.buffer
+        val cw = rect.width()
+        val ch = rect.height()
+        val rowBytesLen = cw * 4
+        val outArr = ByteArray(rowBytesLen * ch)
+        val tmpRow = ByteArray(rowBytesLen)
+        val baseRowOffset = rect.left * pixelStride
+        for (y in 0 until ch) {
+            val srcPos = (rect.top + y) * rowStride + baseRowOffset
+            val dstPos = y * rowBytesLen
+            buf.position(srcPos)
+            if (pixelStride == 4) {
+                buf.get(outArr, dstPos, rowBytesLen)
+            } else {
+                for (x in 0 until cw) {
+                    buf.position(srcPos + x * pixelStride)
+                    buf.get(tmpRow, x * 4, 4)
+                }
+                System.arraycopy(tmpRow, 0, outArr, dstPos, rowBytesLen)
+            }
+        }
+        val bmp = Bitmap.createBitmap(cw, ch, Bitmap.Config.ARGB_8888)
+        bmp.copyPixelsFromBuffer(java.nio.ByteBuffer.wrap(outArr))
+        return bmp
+    }
 }

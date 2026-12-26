@@ -111,10 +111,33 @@ class TemplateFinder(private val frame: Bitmap) {
     }
 
     /**
+     * 多帧关键帧/掩码匹配：复用同一张屏幕截图的灰度金字塔，任一帧达到 threshold 立即早停返回，
+     * 否则返回所有候选帧中置信度最高的 Match。
+     */
+    fun findMulti(
+        tpl: Bitmap,
+        extraTpls: List<Bitmap>,
+        mask: Bitmap?,
+        roi: Rect,
+        masks: List<Rect>,
+        threshold: Float
+    ): Match? {
+        var best = find(tpl, roi, masks, threshold, mask)
+        if (best != null && best.conf >= threshold) return best
+        for (alt in extraTpls) {
+            val m = find(alt, roi, masks, threshold, mask = null)
+            if (m != null && (best == null || m.conf > best.conf)) best = m
+            if (best != null && best.conf >= threshold) return best
+        }
+        return best
+    }
+
+    /**
      * 在 roi 内查找 tpl：要求模板完整落在 roi 内（roi 为空/模板比 roi 大 → 返回 null）。
      * threshold 仅用于提前结束（某候选精验已达标即返回）。
+     * mask 非空且与 tpl 同尺寸时，alpha ≤ 127 的像素在粗搜、细化与精验中均被跳过（用于动态快照稳定掩码）。
      */
-    fun find(tpl: Bitmap, roi: Rect, masks: List<Rect>, threshold: Float): Match? {
+    fun find(tpl: Bitmap, roi: Rect, masks: List<Rect>, threshold: Float, mask: Bitmap? = null): Match? {
         val tw = tpl.width
         val th = tpl.height
         if (tw <= 0 || th <= 0 || tw > width || th > height) return null
@@ -141,9 +164,20 @@ class TemplateFinder(private val frame: Bitmap) {
             g
         }
 
-        // ---- 模板灰度金字塔 ----
+        // ---- 模板灰度金字塔（含可选动态快照掩码） ----
         val tpix = IntArray(tw * th)
         tpl.getPixels(tpix, 0, tw, 0, 0, tw, th)
+        val tplMask: BooleanArray? = if (mask != null && mask.width == tw && mask.height == th) {
+            val mp = IntArray(tw * th)
+            mask.getPixels(mp, 0, tw, 0, 0, tw, th)
+            var kept = 0
+            val out = BooleanArray(tw * th) { i ->
+                val ok = ((mp[i] ushr 24) and 0xFF) > 127
+                if (ok) kept++
+                ok
+            }
+            if (kept >= 4) out else null
+        } else null
         val tg = Array(lvCount) { IntArray(0) }
         val tlw = IntArray(lvCount)
         val tlh = IntArray(lvCount)
@@ -233,9 +267,9 @@ class TemplateFinder(private val frame: Bitmap) {
             val cy = cy0 + py
             for (px in 0 until posW) {
                 val cx = cx0 + px
-                // 悬浮条等遮罩：只对「模板矩形与遮罩相交」的候选走逐格跳过路径
-                var overlapped = false
-                if (masks.isNotEmpty()) {
+                // 悬浮条遮罩或动态快照模板掩码：走逐格跳过路径
+                var overlapped = tplMask != null
+                if (!overlapped && masks.isNotEmpty()) {
                     val fl = cx * S
                     val ft = cy * S
                     for (m in masks) {
@@ -247,7 +281,7 @@ class TemplateFinder(private val frame: Bitmap) {
                 }
                 val score: Float
                 if (overlapped) {
-                    // 逐格跳过被遮罩的模板像素（否则悬浮条覆盖模板边缘会把对齐带偏）
+                    // 逐格跳过被遮罩的屏幕像素及动态快照忽略像素
                     val bx0 = cx * S + S / 2
                     val by0 = cy * S + S / 2
                     if (flatTpl) {
@@ -260,8 +294,9 @@ class TemplateFinder(private val frame: Bitmap) {
                             val tRow = ty * tw
                             for (xx in 0 until tW) {
                                 val sx = min(width - 1, bx0 + xx * S)
-                                if (maskGrid != null && maskGrid[fRow + sx]) continue
                                 val tx = min(tw - 1, xx * S + S / 2)
+                                if (maskGrid != null && maskGrid[fRow + sx]) continue
+                                if (tplMask != null && !tplMask[tRow + tx]) continue
                                 val a = framePix[fRow + sx]
                                 val b = tpix[tRow + tx]
                                 diff += max(
@@ -281,11 +316,16 @@ class TemplateFinder(private val frame: Bitmap) {
                         var ti = 0
                         for (yy in 0 until tH) {
                             val base = (cy + yy) * cw + cx
-                            val sy = by0 + yy * S
+                            val sy = min(height - 1, by0 + yy * S)
+                            val ty = min(th - 1, yy * S + S / 2)
                             val mrow = sy * width
+                            val tRow = ty * tw
                             for (xx in 0 until tW) {
                                 val tv = tt[ti++].toDouble()
-                                if (maskGrid != null && maskGrid[mrow + bx0 + xx * S]) continue
+                                val sx = min(width - 1, bx0 + xx * S)
+                                val tx = min(tw - 1, xx * S + S / 2)
+                                if (maskGrid != null && maskGrid[mrow + sx]) continue
+                                if (tplMask != null && !tplMask[tRow + tx]) continue
                                 val a = cg[base + xx].toDouble()
                                 s1 += a; s2 += a * a; t1 += tv; t2 += tv * tv; sft += a * tv
                                 cnt++
@@ -410,7 +450,7 @@ class TemplateFinder(private val frame: Bitmap) {
                         val fpl = nlx * scale
                         val fpt = nly * scale
                         if (fpl < x0 - margin || fpl > x1 + margin || fpt < y0 - margin || fpt > y1 + margin) continue
-                        val sc = grayScore(l, tg[l], tlw[l], tlh[l], nlx, nly, maskGrid, tpix, tw, th)
+                        val sc = grayScore(l, tg[l], tlw[l], tlh[l], nlx, nly, maskGrid, tpix, tw, th, tplMask)
                         if (sc > bsc) {
                             bsc = sc
                             bdx = dx
@@ -434,7 +474,7 @@ class TemplateFinder(private val frame: Bitmap) {
                     val ty = estY + dy
                     // 严格限制在 ROI 内（模板必须完整落在比对框里），也不再越出屏幕
                     if (lx < x0 || lx > x1 || ty < y0 || ty > y1) continue
-                    val c = rgbConfidence(tw, th, lx, ty, tpix, maskGrid)
+                    val c = rgbConfidence(tw, th, lx, ty, tpix, maskGrid, tplMask)
                     if (c > bestConf) {
                         bestConf = c
                         bl = lx
@@ -460,7 +500,8 @@ class TemplateFinder(private val frame: Bitmap) {
         maskGrid: BooleanArray?,
         tpix: IntArray,
         twFull: Int,
-        thFull: Int
+        thFull: Int,
+        tplMask: BooleanArray?
     ): Float {
         val w = gw[l]
         val h = gh[l]
@@ -485,13 +526,14 @@ class TemplateFinder(private val frame: Bitmap) {
             val tRow = ty * twFull
             for (x in 0 until tw) {
                 val sx = min(width - 1, bx0 + x * scale)
+                val tx = min(twFull - 1, x * scale + scale / 2)
                 if (maskGrid != null && maskGrid[mrow + sx]) continue
+                if (tplMask != null && !tplMask[tRow + tx]) continue
                 val ai = f[base + x]
                 val bi = tg[tb + x]
                 val a = ai.toDouble()
                 val b = bi.toDouble()
                 sf += a; sf2 += a * a; st += b; st2 += b * b; sft += a * b
-                val tx = min(twFull - 1, x * scale + scale / 2)
                 val fa = framePix[mrow + sx]
                 val fb = tpix[tRow + tx]
                 rgbDiff += max(
@@ -520,7 +562,15 @@ class TemplateFinder(private val frame: Bitmap) {
      * RGB 三通道零均值归一化互相关（与旧 Runner.confidence 完全一致）：
      * 纯色通道不参与；三通道都纯色时退化为最大通道平均绝对差。
      */
-    private fun rgbConfidence(w: Int, h: Int, left: Int, top: Int, tpix: IntArray, maskGrid: BooleanArray?): Float {
+    private fun rgbConfidence(
+        w: Int,
+        h: Int,
+        left: Int,
+        top: Int,
+        tpix: IntArray,
+        maskGrid: BooleanArray?,
+        tplMask: BooleanArray?
+    ): Float {
         val sf = DoubleArray(3)
         val st = DoubleArray(3)
         val sff = DoubleArray(3)
@@ -534,6 +584,7 @@ class TemplateFinder(private val frame: Bitmap) {
             val mrow = sy * width + left
             for (x in 0 until w) {
                 if (maskGrid != null && maskGrid[mrow + x]) continue
+                if (tplMask != null && !tplMask[row + x]) continue
                 val a = framePix[mrow + x]
                 val b = tpix[row + x]
                 val ar = (a shr 16) and 0xFF

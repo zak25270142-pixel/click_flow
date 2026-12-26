@@ -53,6 +53,59 @@ data class RelPoint(
     }
 }
 
+/** 录制轨迹采样点（x/y 为整屏归一化坐标 0..1，dtMs 为距上一个采样点的时间间隔 ms） */
+data class PathSample(
+    var x: Float = 0.5f,
+    var y: Float = 0.5f,
+    var dtMs: Int = 0
+) {
+    fun toJson(): JSONObject = JSONObject().apply {
+        put("x", x.toDouble())
+        put("y", y.toDouble())
+        put("dtMs", dtMs)
+    }
+
+    companion object {
+        fun fromJson(o: JSONObject) = PathSample(
+            x = o.optDouble("x", 0.5).toFloat().coerceIn(0f, 1f),
+            y = o.optDouble("y", 0.5).toFloat().coerceIn(0f, 1f),
+            dtMs = o.optInt("dtMs", 0).coerceAtLeast(0)
+        )
+    }
+}
+
+/** 编辑层手指滑动录制的完整轨迹（点列 + 真实时间间隔） */
+data class RecordedPath(
+    var id: String = "",
+    var name: String = "",
+    var samples: MutableList<PathSample> = mutableListOf()
+) {
+    fun totalDurationMs(): Int =
+        if (samples.size < 2) 0 else samples.drop(1).sumOf { it.dtMs.coerceAtLeast(1) }.coerceAtLeast(1)
+
+    fun toJson(): JSONObject = JSONObject().apply {
+        put("id", id)
+        put("name", name)
+        val arr = JSONArray()
+        samples.forEach { arr.put(it.toJson()) }
+        put("samples", arr)
+    }
+
+    companion object {
+        fun fromJson(o: JSONObject): RecordedPath {
+            val rp = RecordedPath(
+                id = o.optString("id", ""),
+                name = o.optString("name", "")
+            )
+            val arr = o.optJSONArray("samples")
+            if (arr != null) for (i in 0 until arr.length()) {
+                rp.samples.add(PathSample.fromJson(arr.getJSONObject(i)))
+            }
+            return rp
+        }
+    }
+}
+
 /**
  * 快照：
  *  - id + name：名字用于显示（检测到［登录按钮］）
@@ -78,7 +131,11 @@ data class Snapshot(
     var th: Float = 0.15f,
     var roiA: String = "",
     var roiB: String = "",
-    var rels: MutableList<RelPoint> = mutableListOf()
+    var rels: MutableList<RelPoint> = mutableListOf(),
+    var maskFile: String = "",
+    var extraFiles: MutableList<String> = mutableListOf(),
+    var dynMode: String = "",
+    var dynFrames: Int = 0
 ) {
     fun rel(id: String): RelPoint? = rels.firstOrNull { it.id == id }
 
@@ -91,6 +148,14 @@ data class Snapshot(
         put("tx", tx.toDouble()); put("ty", ty.toDouble())
         put("tw", tw.toDouble()); put("th", th.toDouble())
         put("roiA", roiA); put("roiB", roiB)
+        if (maskFile.isNotBlank()) put("maskFile", maskFile)
+        if (extraFiles.isNotEmpty()) {
+            val ea = JSONArray()
+            extraFiles.forEach { ea.put(it) }
+            put("extraFiles", ea)
+        }
+        if (dynMode.isNotBlank()) put("dynMode", dynMode)
+        if (dynFrames > 0) put("dynFrames", dynFrames)
         val arr = JSONArray()
         rels.forEach { arr.put(it.toJson()) }
         put("rels", arr)
@@ -113,8 +178,16 @@ data class Snapshot(
                 tw = o.optDouble("tw", o.optDouble("rw", 0.6)).toFloat(),
                 th = o.optDouble("th", o.optDouble("rh", 0.15)).toFloat(),
                 roiA = o.optString("roiA", ""),
-                roiB = o.optString("roiB", "")
+                roiB = o.optString("roiB", ""),
+                maskFile = o.optString("maskFile", ""),
+                dynMode = o.optString("dynMode", ""),
+                dynFrames = o.optInt("dynFrames", 0).coerceAtLeast(0)
             )
+            val ea = o.optJSONArray("extraFiles")
+            if (ea != null) for (i in 0 until ea.length()) {
+                val f = ea.optString(i, "")
+                if (f.isNotBlank()) s.extraFiles.add(f)
+            }
             val arr = o.optJSONArray("rels")
             if (arr != null) for (i in 0 until arr.length()) s.rels.add(RelPoint.fromJson(arr.getJSONObject(i)))
             return s
@@ -126,8 +199,9 @@ data class Snapshot(
  * 编程积木：
  *  - delay：延时 ms
  *  - tap：点击 ptA；dur=按住时长 ms(≥1)；jitter=随机抖动半径 px；blocking=是否阻塞（false 发出点击后立即继续，相邻非阻塞点击合并成一次多指同时点击）
- *  - drag：拖动 ptA → ptB；dur=滑动时长 ms(≥1)
- *  - path：连续轨迹拖动 ptPath[0→1→…]；dur=总滑动时长 ms(≥1)
+ *  - drag：统一拖动积木（原 path 已合并）：
+ *      • 坐标点模式：ptPath（≥2 个点）+ segDurs（每两相邻点间的时间间隔 ms，length = ptPath.size - 1）
+ *      • 录轨模式：recPathId 指向 Flow.recordedPaths 中的一条录制轨迹（含真实点列与时间间隔）
  *  - multiTap：紫色连点；对 ptA 连续点击 repeatCount 次，每次间隔 intervalMs，可选期间是否阻塞
  *  - clickIf：橙色快捷条件点击/拖动；click [A] if 检测到 [xxx]
  *  - elseClickIf：橙色分支链条件点击/拖动；else click [A] if 检测到 [xxx]
@@ -144,6 +218,8 @@ data class Card(
     var ptA: String = "",
     var ptB: String = "",
     var ptPath: MutableList<String> = mutableListOf(),
+    var segDurs: MutableList<Int> = mutableListOf(),
+    var recPathId: String = "",
     var funcId: String = "",
     var dur: Int = 40,
     var jitter: Int = 0,
@@ -156,10 +232,46 @@ data class Card(
     var intervalMs: Int = 0,
     var repeatCount: Int = 5,
     var dragMode: Boolean = false,
+    var detached: Boolean = false,
     var ms: Int = 500,
     var body: MutableList<Card> = mutableListOf()
 ) {
-    fun fresh(): Card = copy(ptPath = ArrayList(ptPath), body = mutableListOf())
+    fun fresh(): Card = copy(
+        ptPath = ArrayList(ptPath),
+        segDurs = ArrayList(segDurs),
+        body = mutableListOf()
+    )
+
+    /** 统一获取拖动坐标点序列（兼容旧版仅填 ptA/ptB 的卡片） */
+    fun effectiveDragPoints(): List<String> = when {
+        ptPath.isNotEmpty() -> ptPath
+        ptA.isNotBlank() && ptB.isNotBlank() -> listOf(ptA, ptB)
+        ptA.isNotBlank() -> listOf(ptA)
+        else -> emptyList()
+    }
+
+    /** 统一获取每段时长列表（长度 = (pointCount - 1).coerceAtLeast(0)，自动按 dur 均分补齐） */
+    fun effectiveSegDurs(pointCount: Int = effectiveDragPoints().size): List<Int> {
+        val need = (pointCount - 1).coerceAtLeast(0)
+        if (need == 0) return emptyList()
+        if (segDurs.size == need && segDurs.all { it >= 1 }) return segDurs.toList()
+        val total = dur.coerceAtLeast(need)
+        val base = (total / need).coerceAtLeast(1)
+        val rem = (total - base * need).coerceAtLeast(0)
+        return List(need) { idx -> if (idx == need - 1) base + rem else base }
+    }
+
+    /** 同步 ptA / ptB / dur 与 ptPath / segDurs，保持字段一致 */
+    fun syncDragSummary() {
+        if (type != "drag") return
+        if (recPathId.isBlank()) {
+            ptA = ptPath.firstOrNull() ?: ""
+            ptB = ptPath.lastOrNull() ?: ""
+            val eff = effectiveSegDurs(ptPath.size)
+            segDurs = ArrayList(eff)
+            if (eff.isNotEmpty()) dur = eff.sum().coerceAtLeast(1)
+        }
+    }
 
     fun toJson(): JSONObject = JSONObject().apply {
         put("type", type)
@@ -169,12 +281,19 @@ data class Card(
             ptPath.forEach { pa.put(it) }
             put("ptPath", pa)
         }
+        if (segDurs.isNotEmpty()) {
+            val sa = JSONArray()
+            segDurs.forEach { sa.put(it.coerceAtLeast(1)) }
+            put("segDurs", sa)
+        }
+        if (recPathId.isNotEmpty()) put("recPathId", recPathId)
         if (funcId.isNotEmpty()) put("funcId", funcId)
         put("dur", dur); put("jitter", jitter); put("blocking", blocking)
         put("snapId", snapId); put("notFound", notFound)
         put("thresholdOverride", thresholdOverride.toDouble())
         put("maxRounds", maxRounds); put("maxTimeMs", maxTimeMs); put("intervalMs", intervalMs)
         put("repeatCount", repeatCount); put("dragMode", dragMode)
+        if (detached) put("detached", true)
         put("ms", ms)
         val arr = JSONArray()
         body.forEach { arr.put(it.toJson()) }
@@ -183,10 +302,13 @@ data class Card(
 
     companion object {
         fun fromJson(o: JSONObject): Card {
+            val rawType = o.optString("type", "delay")
+            val normalizedType = if (rawType == "path") "drag" else rawType
             val c = Card(
-                type = o.optString("type", "delay"),
+                type = normalizedType,
                 ptA = o.optString("ptA", ""),
                 ptB = o.optString("ptB", ""),
+                recPathId = o.optString("recPathId", ""),
                 funcId = o.optString("funcId", ""),
                 dur = o.optInt("dur", 40),
                 jitter = o.optInt("jitter", 0),
@@ -199,6 +321,7 @@ data class Card(
                 intervalMs = o.optInt("intervalMs", 0),
                 repeatCount = o.optInt("repeatCount", 5).coerceAtLeast(1),
                 dragMode = o.optBoolean("dragMode", false),
+                detached = o.optBoolean("detached", false),
                 ms = o.optInt("ms", 500)
             )
             val pa = o.optJSONArray("ptPath")
@@ -206,10 +329,31 @@ data class Card(
                 val ref = pa.optString(i, "")
                 if (ref.isNotEmpty()) c.ptPath.add(ref)
             }
+            val sa = o.optJSONArray("segDurs")
+            if (sa != null) for (i in 0 until sa.length()) {
+                c.segDurs.add(sa.optInt(i, 300).coerceAtLeast(1))
+            }
             if (c.dur < 1) {
-                val isDragLike = c.type == "drag" || c.type == "path" ||
+                val isDragLike = c.type == "drag" ||
                     ((c.type == "clickIf" || c.type == "elseClickIf" || c.type == "elseClick") && c.dragMode)
                 c.dur = if (isDragLike) 300 else 40
+            }
+            // 统一旧版 drag（仅 ptA/ptB）和旧版 path（ptPath + 总 dur）
+            if (c.type == "drag" && c.recPathId.isBlank()) {
+                if (c.ptPath.isEmpty() && c.ptA.isNotBlank() && c.ptB.isNotBlank()) {
+                    c.ptPath.add(c.ptA)
+                    c.ptPath.add(c.ptB)
+                }
+                if (c.ptPath.size >= 2 && c.segDurs.size != c.ptPath.size - 1) {
+                    c.segDurs = ArrayList(c.effectiveSegDurs(c.ptPath.size))
+                }
+                if (c.ptPath.isNotEmpty()) {
+                    c.ptA = c.ptPath.first()
+                    c.ptB = c.ptPath.last()
+                }
+                if (c.segDurs.isNotEmpty()) {
+                    c.dur = c.segDurs.sum().coerceAtLeast(1)
+                }
             }
             val arr = o.optJSONArray("body")
             if (arr != null) for (i in 0 until arr.length()) c.body.add(fromJson(arr.getJSONObject(i)))
@@ -222,6 +366,7 @@ data class Flow(
     var name: String = "默认流程",
     var points: MutableList<Point> = mutableListOf(),
     var snapshots: MutableList<Snapshot> = mutableListOf(),
+    var recordedPaths: MutableList<RecordedPath> = mutableListOf(),
     var program: MutableList<Card> = mutableListOf()
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
@@ -229,6 +374,9 @@ data class Flow(
         put("name", name)
         val ps = JSONArray(); points.forEach { ps.put(it.toJson()) }; put("points", ps)
         val ss = JSONArray(); snapshots.forEach { ss.put(it.toJson()) }; put("snapshots", ss)
+        if (recordedPaths.isNotEmpty()) {
+            val rp = JSONArray(); recordedPaths.forEach { rp.put(it.toJson()) }; put("recordedPaths", rp)
+        }
         val pg = JSONArray(); program.forEach { pg.put(it.toJson()) }; put("program", pg)
     }
 
@@ -248,14 +396,70 @@ data class Flow(
             if (ps != null) for (i in 0 until ps.length()) f.points.add(Point.fromJson(ps.getJSONObject(i)))
             val ss = o.optJSONArray("snapshots")
             if (ss != null) for (i in 0 until ss.length()) f.snapshots.add(Snapshot.fromJson(ss.getJSONObject(i)))
+            val rp = o.optJSONArray("recordedPaths")
+            if (rp != null) for (i in 0 until rp.length()) f.recordedPaths.add(RecordedPath.fromJson(rp.getJSONObject(i)))
             val pg = o.optJSONArray("program")
             if (pg != null) for (i in 0 until pg.length()) f.program.add(Card.fromJson(pg.getJSONObject(i)))
             return f
         }
 
-        /** 清理指向已删除坐标点/快照的悬空引用 */
+        /** 把原始手指采样序列简化为归一化 PathSample（保留真实总时长与每段间隔 dtMs） */
+        fun simplifyPathSamples(
+            raw: List<ClickFlowService.TouchSample>,
+            screenW: Float,
+            screenH: Float,
+            minDistPx: Float = 8f,
+            maxPoints: Int = 80
+        ): MutableList<PathSample> {
+            if (raw.size < 2 || screenW <= 0f || screenH <= 0f) return mutableListOf()
+            val filtered = ArrayList<ClickFlowService.TouchSample>(raw.size)
+            filtered.add(raw.first())
+            val minSq = minDistPx * minDistPx
+            for (i in 1 until raw.lastIndex) {
+                val prev = filtered.last()
+                val cur = raw[i]
+                val dx = cur.x - prev.x
+                val dy = cur.y - prev.y
+                val dt = cur.tMs - prev.tMs
+                // 保留明显移动点或停顿点（≥120ms 的原地停顿保留以忠实还原停住）
+                if (dx * dx + dy * dy >= minSq || dt >= 120L) {
+                    filtered.add(cur)
+                }
+            }
+            val last = raw.last()
+            if (filtered.last().x != last.x || filtered.last().y != last.y || filtered.last().tMs != last.tMs) {
+                filtered.add(last)
+            }
+            val picked = if (filtered.size <= maxPoints) {
+                filtered
+            } else {
+                val out = ArrayList<ClickFlowService.TouchSample>(maxPoints)
+                val step = (filtered.size - 1).toDouble() / (maxPoints - 1).toDouble()
+                for (i in 0 until maxPoints - 1) {
+                    out.add(filtered[(i * step).toInt().coerceIn(0, filtered.lastIndex)])
+                }
+                out.add(filtered.last())
+                out
+            }
+            val result = ArrayList<PathSample>(picked.size)
+            for (i in picked.indices) {
+                val s = picked[i]
+                val dt = if (i == 0) 0 else (s.tMs - picked[i - 1].tMs).toInt().coerceAtLeast(1)
+                result.add(
+                    PathSample(
+                        x = (s.x / screenW).coerceIn(0f, 1f),
+                        y = (s.y / screenH).coerceIn(0f, 1f),
+                        dtMs = dt
+                    )
+                )
+            }
+            return result
+        }
+
+        /** 清理指向已删除坐标点/快照/录制轨迹的悬空引用 */
         fun sanitizeReferences(flow: Flow) {
             val snapIds = flow.snapshots.map { it.id }.toSet()
+            val pathIds = flow.recordedPaths.map { it.id }.toSet()
             fun validPoint(ref: String): Boolean {
                 if (ref.isEmpty()) return false
                 val abs = PointRefs.parseAbs(ref)
@@ -268,7 +472,28 @@ data class Flow(
                 for (c in cards) {
                     if (c.ptA.isNotEmpty() && !validPoint(c.ptA)) c.ptA = ""
                     if (c.ptB.isNotEmpty() && !validPoint(c.ptB)) c.ptB = ""
-                    if (c.ptPath.isNotEmpty()) c.ptPath.retainAll { validPoint(it) }
+                    if (c.ptPath.isNotEmpty()) {
+                        c.ptPath.retainAll { validPoint(it) }
+                        if (c.type == "drag") {
+                            if (c.ptPath.size >= 2) {
+                                if (c.segDurs.size != c.ptPath.size - 1) {
+                                    c.segDurs = ArrayList(c.effectiveSegDurs(c.ptPath.size))
+                                }
+                                if (c.recPathId.isBlank()) {
+                                    c.ptA = c.ptPath.first()
+                                    c.ptB = c.ptPath.last()
+                                    c.dur = c.segDurs.sum().coerceAtLeast(1)
+                                }
+                            } else {
+                                c.segDurs.clear()
+                                if (c.recPathId.isBlank()) {
+                                    c.ptA = c.ptPath.firstOrNull() ?: ""
+                                    c.ptB = ""
+                                }
+                            }
+                        }
+                    }
+                    if (c.recPathId.isNotEmpty() && c.recPathId !in pathIds) c.recPathId = ""
                     if (c.snapId.isNotEmpty() && c.snapId !in snapIds) c.snapId = ""
                     clean(c.body)
                 }
@@ -788,6 +1013,19 @@ class FlowStore(private val ctx: Context) {
         return funcInfo(id)
     }
 
+    /** 把当前脚本（含坐标点、快照图库和积木流程）另存新建为一个全局 func */
+    fun createFuncFromFlow(rawName: String, srcFlow: Flow, srcImgDir: File = imgDir): FuncInfo? {
+        val clean = rawName.trim()
+        if (clean.isEmpty() || isReservedName(clean)) return null
+        val unique = uniqueFuncName(clean)
+        val id = nextFuncId()
+        val cloned = Flow.fromJson(JSONObject(srcFlow.toJson().toString()))
+        cloned.name = unique
+        val dir = funcDir(id)
+        if (!writeBundle(dir, cloned, srcImgDir)) return null
+        return funcInfo(id)
+    }
+
     fun loadFunc(id: String): Flow? {
         if (!isSafeKey(id)) return null
         val f = File(funcDir(id), "flow.json")
@@ -965,6 +1203,20 @@ class FlowStore(private val ctx: Context) {
         var i = 1
         while ("点$i" in used) i++
         return "点$i"
+    }
+
+    fun nextPathId(flow: Flow): String {
+        val used = flow.recordedPaths.map { it.id }.toSet()
+        var i = 1
+        while ("path$i" in used) i++
+        return "path$i"
+    }
+
+    fun uniquePathName(flow: Flow): String {
+        val used = flow.recordedPaths.map { it.name }.toSet()
+        var i = 1
+        while ("轨迹$i" in used) i++
+        return "轨迹$i"
     }
 
     fun newSnapshotFile(): String = "snap_${System.currentTimeMillis()}.png"

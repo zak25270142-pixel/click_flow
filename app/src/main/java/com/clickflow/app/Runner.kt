@@ -223,7 +223,8 @@ class FlowRunner(
                 continue
             }
             if (CardRules.isBranchTail(c.type)) {
-                log("✗ 孤立的 ${c.type} 积木（前面没有分支头），已跳过")
+                val hint = if (c.detached) "已拆出、未接入分支链" else "前面没有分支头"
+                log("✗ 孤立的 ${c.type} 积木（$hint），已跳过")
                 i++
                 continue
             }
@@ -271,51 +272,50 @@ class FlowRunner(
                 return Sig.NONE
             }
 
-            "drag" -> {
-                val nameA = PointRefs.displayName(ctx.flow, card.ptA)
-                val nameB = PointRefs.displayName(ctx.flow, card.ptB)
+            "drag", "path" -> {
                 val (sw, sh) = screenSize()
                 val fw = sw.roundToInt(); val fh = sh.roundToInt()
-                val a = resolvePoint(card.ptA, fw, fh, ctx)
-                val b = resolvePoint(card.ptB, fw, fh, ctx)
-                if (a == null || b == null) {
-                    log("✗ 拖动［$nameA］->［$nameB］：坐标点无法解析（未绑定或前文未检测到所属快照）")
+                if (card.recPathId.isNotBlank()) {
+                    val rp = ctx.flow.recordedPaths.firstOrNull { it.id == card.recPathId }
+                    if (rp == null || rp.samples.size < 2) {
+                        log("✗ 拖动：录制轨迹不存在或采样点不足（请重新绑定录轨）")
+                        return Sig.NONE
+                    }
+                    val pts = rp.samples.map { (it.x * sw) to (it.y * sh) }
+                    val durs = rp.samples.drop(1).map { it.dtMs.coerceAtLeast(1).toLong() }
+                    val totalDur = durs.sum().coerceAtLeast(1L)
+                    val ok = svc.swipeTimedPath(pts, durs)
+                    if (!ok) log("✗ 拖动派发失败［录轨:${rp.name}］")
+                    delay(totalDur)
+                    clearCache()
+                    log("拖动［录轨:${rp.name}］ · ${pts.size}点 · ${totalDur}ms")
                     return Sig.NONE
                 }
-                val dur = card.dur.coerceAtLeast(1).toLong()
-                val ok = svc.swipe(a.first, a.second, b.first, b.second, dur)
-                if (!ok) log("✗ 拖动派发失败［$nameA］->［$nameB］")
-                delay(dur)
-                clearCache()
-                log("拖动［$nameA］->［$nameB］ (${a.first.roundToInt()},${a.second.roundToInt()}) → (${b.first.roundToInt()},${b.second.roundToInt()}) · ${dur}ms")
-                return Sig.NONE
-            }
-
-            "path" -> {
-                if (card.ptPath.size < 2) {
-                    log("✗ path：至少需要 2 个轨迹坐标点")
+                val refs = card.effectiveDragPoints()
+                if (refs.size < 2) {
+                    log("✗ 拖动：至少需要 2 个坐标点")
                     return Sig.NONE
                 }
-                val (sw, sh) = screenSize()
-                val fw = sw.roundToInt(); val fh = sh.roundToInt()
-                val resolved = ArrayList<Pair<Float, Float>>(card.ptPath.size)
-                val names = ArrayList<String>(card.ptPath.size)
-                for (ref in card.ptPath) {
+                val resolved = ArrayList<Pair<Float, Float>>(refs.size)
+                val names = ArrayList<String>(refs.size)
+                for (ref in refs) {
                     val nm = PointRefs.displayName(ctx.flow, ref)
                     val pt = resolvePoint(ref, fw, fh, ctx)
                     if (pt == null) {
-                        log("✗ path：坐标点［$nm］无法解析（未绑定或前文未检测到所属快照）")
+                        log("✗ 拖动：坐标点［$nm］无法解析（未绑定或前文未检测到所属快照）")
                         return Sig.NONE
                     }
                     resolved.add(pt)
                     names.add(nm)
                 }
-                val dur = card.dur.coerceAtLeast(1).toLong()
-                val ok = svc.swipePath(resolved, dur)
-                if (!ok) log("✗ path 派发失败")
-                delay(dur)
+                val durs = card.effectiveSegDurs(resolved.size).map { it.coerceAtLeast(1).toLong() }
+                val totalDur = durs.sum().coerceAtLeast(1L)
+                val ok = svc.swipeTimedPath(resolved, durs)
+                if (!ok) log("✗ 拖动派发失败［${names.joinToString(" → ")}］")
+                delay(totalDur)
                 clearCache()
-                log("path ［${names.joinToString(" → ")}］ · ${dur}ms")
+                val segHint = if (durs.size in 2..5) " (${durs.joinToString("+")}ms)" else ""
+                log("拖动［${names.joinToString(" → ")}］ · ${totalDur}ms$segHint")
                 return Sig.NONE
             }
 
@@ -624,8 +624,14 @@ class FlowRunner(
                 return null
             }
             val finder = cachedFinder ?: TemplateFinder(frame).also { cachedFinder = it }
+            val tplMask = if (snap.dynMode == DynamicSnapshotAnalyzer.MODE_MASK && snap.maskFile.isNotBlank()) {
+                getSnap(snap.maskFile, ctx.imgDir)
+            } else null
+            val extraTpls = if (snap.dynMode == DynamicSnapshotAnalyzer.MODE_KEYFRAMES && snap.extraFiles.isNotEmpty()) {
+                snap.extraFiles.mapNotNull { ef -> getSnap(ef, ctx.imgDir) }
+            } else emptyList()
             val f0 = System.currentTimeMillis()
-            val m = finder.find(tpl, roi, cachedMasks, threshold)
+            val m = finder.findMulti(tpl, extraTpls, tplMask, roi, cachedMasks, threshold)
             val findMs = System.currentTimeMillis() - f0
             val f: Find?
             if (m != null && m.conf >= threshold) {
@@ -636,8 +642,13 @@ class FlowRunner(
                 f = null
             }
             val nm = snap.name.takeIf { it.isNotBlank() } ?: snap.id
+            val dynTag = when (snap.dynMode) {
+                DynamicSnapshotAnalyzer.MODE_MASK -> " · 掩码"
+                DynamicSnapshotAnalyzer.MODE_KEYFRAMES -> " · ${extraTpls.size + 1}帧"
+                else -> ""
+            }
             val res = if (f != null) "命中 ${String.format(java.util.Locale.US, "%.2f", f.conf)}" else "未命中"
-            log("⏱ 识别［$nm］ 截图 ${capMs}ms · 建索引 ${buildMs}ms · 查找 ${findMs}ms · $res · 框 ${roi.width()}×${roi.height()}")
+            log("⏱ 识别［$nm］$dynTag 截图 ${capMs}ms · 建索引 ${buildMs}ms · 查找 ${findMs}ms · $res · 框 ${roi.width()}×${roi.height()}")
             matchCache[cacheKey] = f
             return f
         } finally {

@@ -57,6 +57,7 @@ class EditOverlay(private val svc: ClickFlowService, private val store: FlowStor
     private var toolbar: LinearLayout? = null
     private var actionBtn1: TextView? = null
     private var actionBtn2: TextView? = null
+    private var recPathBtn: TextView? = null
     private var deleteBtn: TextView? = null
     private var undoBtn: BarUi.ArrowView? = null
     private var redoBtn: BarUi.ArrowView? = null
@@ -89,14 +90,30 @@ class EditOverlay(private val svc: ClickFlowService, private val store: FlowStor
     var deleteMode = false
         private set
 
+    /** 录轨模式：在编辑画布上按住滑动直接采集点列与真实时间间隔，用于统一「拖动」积木 */
+    var recordPathMode = false
+        private set
+
+    /** 当前在画布上预览的已保存录轨 id */
+    var previewPathId: String? = null
+        private set
+
+    /** 刚录完、待命名保存的临时轨迹（在弹窗背后实时预览） */
+    var pendingRecordedPath: RecordedPath? = null
+        private set
+
     /** 正在画布上可视化的快照 id；非空时处于「取消 / 保存」态 */
     private var previewId: String? = null
     private var previewBaseJson: String? = null
     private var previewUndoDepth = 0
     private var previewBmp: Bitmap? = null
+    private var previewMaskOverlayBmp: Bitmap? = null
 
     fun previewSnapshot(): Snapshot? = previewId?.let { id -> flow.snapshots.firstOrNull { it.id == id } }
     fun previewBitmap(): Bitmap? = previewBmp
+    fun previewMaskOverlayBitmap(): Bitmap? = previewMaskOverlayBmp
+    fun activePreviewPath(): RecordedPath? =
+        pendingRecordedPath ?: previewPathId?.let { id -> flow.recordedPaths.firstOrNull { it.id == id } }
 
     val isShowing: Boolean get() = showing
 
@@ -115,6 +132,8 @@ class EditOverlay(private val svc: ClickFlowService, private val store: FlowStor
         capturing = false
         tempSampleActive = false
         deleteMode = false
+        recordPathMode = false
+        clearPathPreview()
         clearPreview()
         buildToolbar(anchorX, anchorY, anchorCenterX)
         if (!showing) return
@@ -138,6 +157,7 @@ class EditOverlay(private val svc: ClickFlowService, private val store: FlowStor
         toolbar = null
         actionBtn1 = null
         actionBtn2 = null
+        recPathBtn = null
         deleteBtn = null
         undoBtn = null
         redoBtn = null
@@ -145,6 +165,8 @@ class EditOverlay(private val svc: ClickFlowService, private val store: FlowStor
         capturing = false
         tempSampleActive = false
         deleteMode = false
+        recordPathMode = false
+        clearPathPreview()
         clearPreview()
         undoStack.clear()
         redoStack.clear()
@@ -161,6 +183,7 @@ class EditOverlay(private val svc: ClickFlowService, private val store: FlowStor
         toolbar = null
         actionBtn1 = null
         actionBtn2 = null
+        recPathBtn = null
         deleteBtn = null
         undoBtn = null
         redoBtn = null
@@ -168,6 +191,8 @@ class EditOverlay(private val svc: ClickFlowService, private val store: FlowStor
         capturing = false
         tempSampleActive = false
         deleteMode = false
+        recordPathMode = false
+        clearPathPreview()
         clearPreview()
         undoStack.clear()
         redoStack.clear()
@@ -203,6 +228,7 @@ class EditOverlay(private val svc: ClickFlowService, private val store: FlowStor
         btn("+点") { onAddPoint() }
         actionBtn1 = btn("采样") { startSampling() }
         actionBtn2 = btn("快照") { openSnapshotList() }
+        recPathBtn = btn("录轨") { toggleRecordPathMode() }
         deleteBtn = btn("删除") { toggleDeleteMode() }
         content.addView(BarUi.divider(svc))
         svc.moveEyeToEditContent(content)
@@ -240,51 +266,146 @@ class EditOverlay(private val svc: ClickFlowService, private val store: FlowStor
         btn.setOnClickListener { onTap() }
     }
 
-    /** 中间两个动作键始终只有两个，按状态切换：采样/快照 ↔ 取消/拍摄 ↔ 取消/保存 */
+    /** 中间动作键按状态切换：空闲 采样/快照/录轨 ↔ 采样中 取消/拍摄/动拍 ↔ 预览 取消/保存 */
     private fun refreshToolbar() {
         when {
             tempSampleActive -> {
                 setAction(actionBtn1, "取消") { cancelSampling() }
                 setAction(actionBtn2, "拍摄") { doCapture() }
+                setAction(recPathBtn, "动拍") { doBurstCapture() }
             }
             previewId != null -> {
                 setAction(actionBtn1, "取消") { exitPreview(false) }
                 setAction(actionBtn2, "保存") { exitPreview(true) }
+                setAction(recPathBtn, "录轨") { toggleRecordPathMode() }
+            }
+            recordPathMode -> {
+                setAction(actionBtn1, "取消") { exitRecordPathMode() }
+                setAction(actionBtn2, "轨迹") { openRecordedPathList() }
+                setAction(recPathBtn, "录轨") { toggleRecordPathMode() }
             }
             else -> {
                 setAction(actionBtn1, "采样") { startSampling() }
                 setAction(actionBtn2, "快照") { openSnapshotList() }
+                setAction(recPathBtn, "录轨") { toggleRecordPathMode() }
             }
         }
-        val db = deleteBtn
-        if (db != null) {
-            if (deleteMode) {
-                db.setTextColor(Color.WHITE)
-                db.setShadowLayer(0f, 0f, 0f, 0)
+        fun styleTogglePill(btn: TextView?, active: Boolean, color: Int) {
+            if (btn == null) return
+            if (active) {
+                btn.setTextColor(Color.WHITE)
+                btn.setShadowLayer(0f, 0f, 0f, 0)
                 val pill = GradientDrawable().apply {
                     cornerRadius = BarUi.barPx(svc, 9).toFloat()
-                    setColor(0xFFDC2626.toInt())
+                    setColor(color)
                 }
-                db.background = android.graphics.drawable.InsetDrawable(
+                btn.background = android.graphics.drawable.InsetDrawable(
                     pill,
                     BarUi.barPx(svc, 2),
                     BarUi.barPx(svc, 1),
                     BarUi.barPx(svc, 2),
                     BarUi.barPx(svc, 1)
                 )
-                db.setPadding(BarUi.barPx(svc, 5), BarUi.barPx(svc, 5), BarUi.barPx(svc, 5), BarUi.barPx(svc, 5))
             } else {
-                db.setTextColor(BarUi.TEXT)
-                db.setShadowLayer(0f, 0f, 0f, 0)
-                db.background = null
-                db.setPadding(BarUi.barPx(svc, 5), BarUi.barPx(svc, 5), BarUi.barPx(svc, 5), BarUi.barPx(svc, 5))
+                btn.setTextColor(BarUi.TEXT)
+                btn.setShadowLayer(0f, 0f, 0f, 0)
+                btn.background = null
+            }
+            btn.setPadding(BarUi.barPx(svc, 5), BarUi.barPx(svc, 5), BarUi.barPx(svc, 5), BarUi.barPx(svc, 5))
+        }
+        if (tempSampleActive) {
+            styleTogglePill(recPathBtn, true, 0xFFD97706.toInt())
+        } else {
+            styleTogglePill(recPathBtn, recordPathMode, 0xFF059669.toInt())
+        }
+        styleTogglePill(deleteBtn, deleteMode, 0xFFDC2626.toInt())
+    }
+
+    private fun clearPathPreview() {
+        previewPathId = null
+        pendingRecordedPath = null
+    }
+
+    private fun toggleRecordPathMode() {
+        if (recordPathMode) {
+            exitRecordPathMode()
+            return
+        }
+        closeAllPanels()
+        if (previewId != null) exitPreview(true)
+        tempSampleActive = false
+        deleteMode = false
+        recordPathMode = true
+        pendingRecordedPath = null
+        if (layerHidden) svc.setEyeVisible(true)
+        refreshToolbar()
+        layer?.invalidate()
+        svc.toastX("请在屏幕上按住滑动录制轨迹（点「轨迹」管理）")
+    }
+
+    private fun exitRecordPathMode() {
+        recordPathMode = false
+        pendingRecordedPath = null
+        refreshToolbar()
+        layer?.invalidate()
+    }
+
+    fun onPathRecorded(raw: List<ClickFlowService.TouchSample>, w: Float, h: Float) {
+        val samples = Flow.simplifyPathSamples(raw, w, h)
+        if (samples.size < 2) {
+            svc.toastX("滑动太短，请重新录制")
+            return
+        }
+        val defaultName = store.uniquePathName(flow)
+        val rp = RecordedPath(id = "", name = defaultName, samples = samples.toMutableList())
+        pendingRecordedPath = rp
+        layer?.invalidate()
+        showInputDialog(
+            title = "保存录制轨迹",
+            message = "共 ${rp.samples.size} 个采样点 · 总时长 ${rp.totalDurationMs()}ms\n保存后可在「拖动」积木的「录轨 path」模式里选用",
+            fields = listOf(FieldSpec("轨迹名称", defaultName, false)),
+            columns = 1,
+            leadingActions = listOf(
+                ActionSpec("重录", 0xFF059669.toInt(), 0xFFD1FAE5.toInt()) {
+                    pendingRecordedPath = null
+                    closeInputDialog()
+                    layer?.invalidate()
+                    svc.toastX("请重新滑动录制轨迹")
+                }
+            )
+        ) { vals ->
+            val nm = vals[0].trim().ifEmpty { store.uniquePathName(flow) }
+            pushUndo()
+            val saved = RecordedPath(
+                id = store.nextPathId(flow),
+                name = nm,
+                samples = rp.samples.map { it.copy() }.toMutableList()
+            )
+            flow.recordedPaths.add(saved)
+            save()
+            pendingRecordedPath = null
+            previewPathId = saved.id
+            recordPathMode = false
+            refreshToolbar()
+            layer?.invalidate()
+            svc.toastX("已保存轨迹「$nm」（${saved.samples.size}点 · ${saved.totalDurationMs()}ms）")
+            true
+        }
+        inputCleanup = {
+            if (pendingRecordedPath === rp) {
+                pendingRecordedPath = null
+                layer?.invalidate()
             }
         }
     }
 
     private fun toggleDeleteMode() {
         deleteMode = !deleteMode
-        if (deleteMode) tempSampleActive = false
+        if (deleteMode) {
+            tempSampleActive = false
+            recordPathMode = false
+            pendingRecordedPath = null
+        }
         refreshToolbar()
         layer?.invalidate()
     }
@@ -320,6 +441,8 @@ class EditOverlay(private val svc: ClickFlowService, private val store: FlowStor
         closeAllPanels()
         pushUndo()
         deleteMode = false
+        recordPathMode = false
+        pendingRecordedPath = null
         tempSampleActive = true
         sampleRect = RectF(0.15f, 0.42f, 0.85f, 0.54f)
         refreshToolbar()
@@ -352,6 +475,8 @@ class EditOverlay(private val svc: ClickFlowService, private val store: FlowStor
         layer?.selectedPointId = null
         layer?.selectedRelId = null
         deleteMode = false
+        recordPathMode = false
+        clearPathPreview()
         if (layerHidden) svc.setEyeVisible(true)
         refreshToolbar()
         updateUndoButtons()
@@ -380,9 +505,29 @@ class EditOverlay(private val svc: ClickFlowService, private val store: FlowStor
     private fun loadPreviewBitmap(snapId: String?) {
         previewBmp?.let { try { it.recycle() } catch (_: Throwable) {} }
         previewBmp = null
+        previewMaskOverlayBmp?.let { try { it.recycle() } catch (_: Throwable) {} }
+        previewMaskOverlayBmp = null
         if (snapId == null) return
-        val file = flow.snapshots.firstOrNull { it.id == snapId }?.file ?: ""
-        previewBmp = if (file.isEmpty()) null else store.loadSnapshot(file)
+        val snap = flow.snapshots.firstOrNull { it.id == snapId } ?: return
+        previewBmp = if (snap.file.isEmpty()) null else store.loadSnapshot(snap.file)
+        if (snap.dynMode == DynamicSnapshotAnalyzer.MODE_MASK && snap.maskFile.isNotBlank()) {
+            val m = store.loadSnapshot(snap.maskFile)
+            if (m != null) {
+                try {
+                    val mw = m.width
+                    val mh = m.height
+                    val px = IntArray(mw * mh)
+                    m.getPixels(px, 0, mw, 0, 0, mw, mh)
+                    for (i in px.indices) {
+                        val a = (px[i] ushr 24) and 0xFF
+                        px[i] = if (a <= 127) 0x77EF4444 else Color.TRANSPARENT
+                    }
+                    previewMaskOverlayBmp = Bitmap.createBitmap(px, mw, mh, Bitmap.Config.ARGB_8888)
+                } finally {
+                    try { m.recycle() } catch (_: Throwable) {}
+                }
+            }
+        }
     }
 
     private fun clearPreview() {
@@ -720,6 +865,119 @@ class EditOverlay(private val svc: ClickFlowService, private val store: FlowStor
         }
     }
 
+    /** 动拍：1s 实时连拍（已授权投影走 ~30fps 流式抓帧，未授权退化低帧率连拍），自动生成稳定掩码或关键帧组 */
+    private fun doBurstCapture() {
+        if (!tempSampleActive) {
+            svc.toastX("先点「采样」画取景框")
+            return
+        }
+        if (capturing) return
+        val (dsw, dsh) = svc.displaySize()
+        val estW = Math.round((sampleRect.right - sampleRect.left) * dsw)
+        val estH = Math.round((sampleRect.bottom - sampleRect.top) * dsh)
+        if (estW < 16 || estH < 16) {
+            svc.toastX("采样框太小（至少 16 px）")
+            return
+        }
+        capturing = true
+        setVisible(false)
+        scope.launch {
+            var okId: String? = null
+            var baseline: String? = null
+            var undoDepth = 0
+            var burstFrames: List<Bitmap> = emptyList()
+            var analysis: DynamicSnapshotAnalyzer.AnalysisResult? = null
+            try {
+                delay(150)
+                val burst = svc.captureBurst(sampleRect, durationMs = 1000L, maxFrames = 30)
+                if (burst == null || burst.frames.isEmpty()) {
+                    svc.toastX("动态连拍失败：${svc.captureFailReason()}")
+                } else {
+                    burstFrames = burst.frames
+                    val res = kotlinx.coroutines.withContext(Dispatchers.Default) {
+                        DynamicSnapshotAnalyzer.analyze(burstFrames)
+                    }
+                    analysis = res
+                    if (res == null) {
+                        svc.toastX("动态快照分析失败")
+                    } else {
+                        val file = store.newSnapshotFile()
+                        store.saveSnapshot(res.template, file)
+                        var maskFile = ""
+                        val extraFiles = mutableListOf<String>()
+                        if (res.dynMode == DynamicSnapshotAnalyzer.MODE_MASK && res.mask != null) {
+                            maskFile = store.newSnapshotFile()
+                            store.saveSnapshot(res.mask, maskFile)
+                        } else if (res.dynMode == DynamicSnapshotAnalyzer.MODE_KEYFRAMES) {
+                            for (alt in res.extras) {
+                                val ef = store.newSnapshotFile()
+                                store.saveSnapshot(alt, ef)
+                                extraFiles.add(ef)
+                            }
+                        }
+                        val cr = burst.cropRect
+                        val fw = burst.screenWidth.toFloat().coerceAtLeast(1f)
+                        val fh = burst.screenHeight.toFloat().coerceAtLeast(1f)
+                        val nx = cr.left.toFloat() / fw
+                        val ny = cr.top.toFloat() / fh
+                        val nw = cr.width().toFloat() / fw
+                        val nh = cr.height().toFloat() / fh
+                        val id = store.nextSnapshotId(flow)
+                        val snap = Snapshot(
+                            id = id,
+                            name = store.uniqueSnapshotName(flow),
+                            file = file,
+                            threshold = AppPrefs.getDefaults(svc).snapThreshold,
+                            roiBound = false,
+                            rx = nx, ry = ny, rw = nw, rh = nh,
+                            tx = nx, ty = ny, tw = nw, th = nh,
+                            maskFile = maskFile,
+                            extraFiles = extraFiles,
+                            dynMode = res.dynMode,
+                            dynFrames = res.totalFrames
+                        )
+                        baseline = snapshotJson()
+                        pushUndo()
+                        undoDepth = undoStack.size - 1
+                        flow.snapshots.add(snap)
+                        save()
+                        okId = id
+                        val hint = if (burst.isRealtime) "" else " · 低帧率（主页「授权截图」可开 30fps）"
+                        val summary = when (res.dynMode) {
+                            DynamicSnapshotAnalyzer.MODE_MASK ->
+                                "动态掩码快照：稳定 ${(res.staticRatio * 100f).toInt()}%（${res.totalFrames} 帧$hint）\n红色区为自动忽略的动态特效"
+                            DynamicSnapshotAnalyzer.MODE_KEYFRAMES ->
+                                "动态多帧快照：提取 ${extraFiles.size + 1} 个关键帧（${res.totalFrames} 帧$hint）"
+                            else ->
+                                "画面稳定，已存为标准快照（${res.totalFrames} 帧$hint）"
+                        }
+                        svc.toastX(summary)
+                    }
+                }
+            } catch (t: Throwable) {
+                svc.toastX("动拍失败: ${t.message}")
+            } finally {
+                burstFrames.forEach { try { it.recycle() } catch (_: Throwable) {} }
+                analysis?.let { r ->
+                    try { r.template.recycle() } catch (_: Throwable) {}
+                    try { r.mask?.recycle() } catch (_: Throwable) {}
+                    r.extras.forEach { try { it.recycle() } catch (_: Throwable) {} }
+                }
+                capturing = false
+                tempSampleActive = false
+                val doneId = okId
+                val base = baseline
+                if (doneId != null && base != null && showing) {
+                    enterPreview(doneId, base, undoDepth)
+                } else {
+                    refreshToolbar()
+                    layer?.invalidate()
+                }
+                setVisible(true)
+            }
+        }
+    }
+
     // ---------------- 快照列表 / 设置 ----------------
 
     private fun closeAllPanels() {
@@ -1041,10 +1299,24 @@ class EditOverlay(private val svc: ClickFlowService, private val store: FlowStor
                     store.loadSnapshot(s.file)?.let { setImageBitmap(it) }
                 }
                 row.addView(thumb, LinearLayout.LayoutParams(px(56f), px(40f)))
-                row.addView(tv(s.name.takeIf { it.isNotBlank() } ?: s.id, 13.5f, pal.text, true).apply {
+                val infoCol = LinearLayout(svc).apply { orientation = LinearLayout.VERTICAL }
+                infoCol.addView(tv(s.name.takeIf { it.isNotBlank() } ?: s.id, 13.5f, pal.text, true).apply {
                     maxLines = 1
                     ellipsize = TextUtils.TruncateAt.END
-                }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                })
+                if (s.dynMode.isNotBlank()) {
+                    val badge = when (s.dynMode) {
+                        DynamicSnapshotAnalyzer.MODE_MASK -> "动态·掩码（${s.dynFrames}帧）"
+                        DynamicSnapshotAnalyzer.MODE_KEYFRAMES -> "动态·${s.extraFiles.size + 1}关键帧（${s.dynFrames}帧）"
+                        else -> ""
+                    }
+                    if (badge.isNotEmpty()) {
+                        infoCol.addView(tv(badge, 10.5f, 0xFFD97706.toInt(), true).apply {
+                            setPadding(0, px(2f), 0, 0)
+                        })
+                    }
+                }
+                row.addView(infoCol, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
                     marginStart = px(10f)
                     marginEnd = px(6f)
                 })
@@ -1115,6 +1387,193 @@ class EditOverlay(private val svc: ClickFlowService, private val store: FlowStor
             libPanel = root
         } catch (t: Throwable) {
             svc.toastX("打开快照列表失败: ${t.message}")
+        }
+    }
+
+    private fun openRecordedPathList() {
+        closeAllPanels()
+        val pal = popupPalette()
+        val d = svc.resources.displayMetrics.density
+        fun px(v: Float) = (v * d + 0.5f).toInt()
+        val (swi, shi) = svc.displaySize()
+
+        val root = FrameLayout(svc).apply {
+            setBackgroundColor(pal.scrim)
+            setPadding(px(14f), px(36f), px(14f), px(20f))
+            isClickable = true
+            setOnClickListener { removeLib() }
+        }
+        val card = PopupCardLayout(svc, (shi * 0.76f).toInt()).apply {
+            background = GradientDrawable().apply {
+                cornerRadius = px(18f).toFloat()
+                setColor(pal.cardBg)
+                setStroke(px(1.3f).coerceAtLeast(1), pal.cardStroke)
+            }
+            setPadding(px(16f), px(14f), px(16f), px(12f))
+            isClickable = true
+            setOnClickListener { }
+        }
+        fun tv(s: String, size: Float, color: Int, bold: Boolean = false): TextView =
+            TextView(svc).apply {
+                text = s
+                textSize = size
+                setTextColor(color)
+                if (bold) setTypeface(typeface, android.graphics.Typeface.BOLD)
+                includeFontPadding = false
+            }
+        val head = LinearLayout(svc).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, 0, 0, px(10f))
+        }
+        head.addView(View(svc).apply {
+            background = GradientDrawable().apply {
+                cornerRadius = px(2f).toFloat()
+                setColor(0xFF059669.toInt())
+            }
+        }, LinearLayout.LayoutParams(px(4f), px(18f)).apply { marginEnd = px(8f) })
+        head.addView(tv("录轨管理", 16f, pal.text, true), LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        head.addView(tv("✕", 14f, pal.sub, true).apply {
+            gravity = Gravity.CENTER
+            background = GradientDrawable().apply {
+                cornerRadius = px(14f).toFloat()
+                setColor(pal.closeBg)
+                setStroke(px(1f).coerceAtLeast(1), pal.cardStroke)
+            }
+            minWidth = px(28f)
+            minHeight = px(28f)
+            setOnClickListener { removeLib() }
+        })
+        card.addView(head)
+        card.addView(View(svc).apply { setBackgroundColor(pal.divider) },
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, px(1f).coerceAtLeast(1)))
+
+        if (flow.recordedPaths.isEmpty()) {
+            card.addView(tv("暂无录制轨迹（点工具条「录轨」后在屏幕滑动即可录制）", 13f, pal.muted).apply {
+                setPadding(0, px(14f), 0, px(14f))
+            })
+        } else {
+            val list = LinearLayout(svc).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(0, px(2f), 0, px(4f))
+            }
+            for (rp in flow.recordedPaths.toList()) {
+                if (list.childCount > 0) {
+                    list.addView(View(svc).apply { setBackgroundColor(pal.divider) },
+                        LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, px(1f).coerceAtLeast(1)))
+                }
+                val row = LinearLayout(svc).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding(0, px(10f), 0, px(10f))
+                }
+                val info = LinearLayout(svc).apply { orientation = LinearLayout.VERTICAL }
+                info.addView(tv(rp.name.ifBlank { rp.id }, 13.5f, pal.text, true).apply {
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                })
+                info.addView(tv("${rp.samples.size} 点 · ${rp.totalDurationMs()}ms", 11.5f, pal.muted).apply {
+                    setPadding(0, px(2f), 0, 0)
+                })
+                row.addView(info, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    marginEnd = px(6f)
+                })
+                fun pill(label: String, fg: Int, bg: Int, border: Int, onTap: () -> Unit): TextView =
+                    tv(label, 11.5f, fg, true).apply {
+                        setPadding(px(9f), px(6f), px(9f), px(6f))
+                        background = GradientDrawable().apply {
+                            cornerRadius = px(8f).toFloat()
+                            setColor(bg)
+                            setStroke(px(1.2f).coerceAtLeast(1), border)
+                        }
+                        setOnClickListener { onTap() }
+                    }
+                val isPrev = previewPathId == rp.id
+                row.addView(pill(if (isPrev) "收起" else "预览", pal.choiceFg, pal.choiceBg, pal.choiceStroke) {
+                    previewPathId = if (isPrev) null else rp.id
+                    if (!isPrev && layerHidden) svc.setEyeVisible(true)
+                    layer?.invalidate()
+                    removeLib()
+                })
+                row.addView(pill("改名", pal.text, pal.btnBg, pal.cardStroke) {
+                    removeLib()
+                    showInputDialog(
+                        title = "重命名轨迹",
+                        message = null,
+                        fields = listOf(FieldSpec("轨迹名称", rp.name, false)),
+                        columns = 1
+                    ) { vals ->
+                        val nm = vals[0].trim()
+                        if (nm.isEmpty()) { svc.toastX("名称不能为空"); return@showInputDialog false }
+                        pushUndo()
+                        rp.name = nm
+                        save()
+                        layer?.invalidate()
+                        true
+                    }
+                }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    marginStart = px(5f)
+                })
+                row.addView(pill("删除", pal.dangerFg, pal.dangerBg, pal.dangerStroke) {
+                    pushUndo()
+                    flow.recordedPaths.removeAll { it.id == rp.id }
+                    if (previewPathId == rp.id) previewPathId = null
+                    Flow.sanitizeReferences(flow)
+                    save()
+                    layer?.invalidate()
+                    removeLib()
+                    openRecordedPathList()
+                }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    marginStart = px(5f)
+                })
+                list.addView(row)
+            }
+            val sc = BoundedScrollView(svc, (shi * 0.52f).toInt()).apply {
+                isFillViewport = false
+                isVerticalScrollBarEnabled = true
+                addView(list)
+            }
+            card.scrollBody = sc
+            card.addView(sc, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = px(2f)
+            })
+        }
+        card.addView(View(svc).apply { setBackgroundColor(pal.divider) },
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, px(1f).coerceAtLeast(1)))
+        val foot = LinearLayout(svc).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.END
+            setPadding(0, px(10f), 0, 0)
+        }
+        if (previewPathId != null) {
+            foot.addView(tv("清除预览", 13f, pal.muted, true).apply {
+                setPadding(px(14f), px(8f), px(14f), px(8f))
+                setOnClickListener {
+                    previewPathId = null
+                    layer?.invalidate()
+                    removeLib()
+                }
+            })
+            foot.addView(View(svc), LinearLayout.LayoutParams(0, 1, 1f))
+        }
+        foot.addView(tv("关闭", 13f, pal.text, true).apply {
+            setPadding(px(20f), px(8f), px(20f), px(8f))
+            background = GradientDrawable().apply {
+                cornerRadius = px(10f).toFloat()
+                setColor(pal.btnBg)
+                setStroke(px(1.2f).coerceAtLeast(1), pal.cardStroke)
+            }
+            setOnClickListener { removeLib() }
+        })
+        card.addView(foot)
+
+        val cardW = min((swi * 0.92f).toInt(), px(500f))
+        root.addView(card, FrameLayout.LayoutParams(cardW, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER))
+        try {
+            wm.addView(root, panelLp())
+            libPanel = root
+        } catch (t: Throwable) {
+            svc.toastX("打开录轨列表失败: ${t.message}")
         }
     }
 
@@ -2295,6 +2754,29 @@ class EditLayerView(
         style = Paint.Style.FILL
         color = 0xEE3B82F6.toInt()
     }
+    private val recDrawPath = Path()
+    private val recTrailHalo = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        color = 0xCC064E3B.toInt()
+        strokeWidth = 6f * dp
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
+    }
+    private val recTrailLine = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        color = 0xEE10B981.toInt()
+        strokeWidth = 3f * dp
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
+    }
+    private val recStartFill = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+        color = 0xFF34D399.toInt()
+    }
+    private val recEndFill = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+        color = 0xFF059669.toInt()
+    }
     private val slopPx = ViewConfiguration.get(context).scaledTouchSlop
     private val loc = IntArray(2)
     private val art = MarkerArt(resources.displayMetrics.density)
@@ -2399,21 +2881,49 @@ class EditLayerView(
                 0xCCFB923C.toInt()
             )
         }
+        overlay.activePreviewPath()?.let { rp -> drawRecordedPath(canvas, rp, w, h) }
         if (fwdTracking && fwdMoved && fwdSamples.size >= 2) {
             fwdDrawPath.rewind()
             fwdDrawPath.moveTo(fwdSamples[0].x, fwdSamples[0].y)
             for (k in 1 until fwdSamples.size) {
                 fwdDrawPath.lineTo(fwdSamples[k].x, fwdSamples[k].y)
             }
-            canvas.drawPath(fwdDrawPath, fwdTrailHalo)
-            canvas.drawPath(fwdDrawPath, fwdTrailLine)
+            val isRec = overlay.recordPathMode
+            canvas.drawPath(fwdDrawPath, if (isRec) recTrailHalo else fwdTrailHalo)
+            canvas.drawPath(fwdDrawPath, if (isRec) recTrailLine else fwdTrailLine)
             val tail = fwdSamples.last()
-            canvas.drawCircle(fwdSamples[0].x, fwdSamples[0].y, 6f * dp, fwdDotHalo)
-            canvas.drawCircle(fwdSamples[0].x, fwdSamples[0].y, 4f * dp, fwdDotFill)
+            canvas.drawCircle(fwdSamples[0].x, fwdSamples[0].y, (if (isRec) 7f else 6f) * dp, fwdDotHalo)
+            canvas.drawCircle(fwdSamples[0].x, fwdSamples[0].y, (if (isRec) 5f else 4f) * dp, if (isRec) recStartFill else fwdDotFill)
             canvas.drawCircle(tail.x, tail.y, 10f * dp, fwdDotHalo)
-            canvas.drawCircle(tail.x, tail.y, 7.5f * dp, fwdDotFill)
+            canvas.drawCircle(tail.x, tail.y, 7.5f * dp, if (isRec) recEndFill else fwdDotFill)
         }
         canvas.restore()
+    }
+
+    private fun drawRecordedPath(c: Canvas, rp: RecordedPath, w: Float, h: Float) {
+        if (rp.samples.size < 2) return
+        recDrawPath.rewind()
+        val s0 = rp.samples[0]
+        recDrawPath.moveTo(s0.x * w, s0.y * h)
+        for (i in 1 until rp.samples.size) {
+            val s = rp.samples[i]
+            recDrawPath.lineTo(s.x * w, s.y * h)
+        }
+        c.drawPath(recDrawPath, recTrailHalo)
+        c.drawPath(recDrawPath, recTrailLine)
+        val end = rp.samples.last()
+        c.drawCircle(s0.x * w, s0.y * h, 7f * dp, fwdDotHalo)
+        c.drawCircle(s0.x * w, s0.y * h, 5f * dp, recStartFill)
+        c.drawCircle(end.x * w, end.y * h, 10f * dp, fwdDotHalo)
+        c.drawCircle(end.x * w, end.y * h, 7.5f * dp, recEndFill)
+        val label = if (rp.id.isBlank()) "待保存 · ${rp.totalDurationMs()}ms" else "${rp.name} · ${rp.totalDurationMs()}ms"
+        art.drawLabel(
+            c, label,
+            (s0.x * w).coerceIn(56f * dp, (w - 56f * dp).coerceAtLeast(56f * dp)),
+            (s0.y * h - 18f * dp).coerceAtLeast(24f * dp),
+            10.5f,
+            0xEE10B981.toInt()
+        )
     }
 
     /** 快照可视化：双层对比虚线模板框 + 利落蓝色折角检测范围框 */
@@ -2422,6 +2932,8 @@ class EditLayerView(
         val r = l + snap.tw * w; val b = t + snap.th * h
         val bmp = overlay.previewBitmap()
         if (bmp != null) c.drawBitmap(bmp, null, RectF(l, t, r, b), previewBmpPaint)
+        val maskOverlay = overlay.previewMaskOverlayBitmap()
+        if (maskOverlay != null) c.drawBitmap(maskOverlay, null, RectF(l, t, r, b), null)
         c.drawRect(l, t, r, b, previewTint)
         c.drawRect(l, t, r, b, dashedHalo)
         c.drawRect(l, t, r, b, dashedBorder)
@@ -2532,6 +3044,21 @@ class EditLayerView(
                     }
                     return true
                 }
+                if (overlay.recordPathMode) {
+                    if (selectedPointId != null || selectedRelId != null) {
+                        selectedPointId = null
+                        selectedRelId = null
+                        invalidate()
+                    }
+                    fwdTracking = true
+                    fwdMoved = false
+                    fwdClearedSelection = false
+                    downX = x; downY = y; lastX = x; lastY = y
+                    downTime = SystemClock.uptimeMillis()
+                    fwdSamples.clear()
+                    fwdSamples.add(ClickFlowService.TouchSample(x, y, downTime))
+                    return true
+                }
                 val snap = overlay.previewSnapshot()
                 // 命中相对锚点（橙色，后添加的在上）
                 if (snap != null) {
@@ -2617,9 +3144,12 @@ class EditLayerView(
                 if (fwdTracking) {
                     val now = SystemClock.uptimeMillis()
                     if (!fwdMoved && dist(x, y, downX, downY) > slopPx) fwdMoved = true
-                    if (dist(x, y, lastX, lastY) >= 2f) {
+                    val lastT = fwdSamples.lastOrNull()?.tMs ?: downTime
+                    val movedEnough = dist(x, y, lastX, lastY) >= 2f
+                    val pauseBeat = overlay.recordPathMode && (now - lastT >= 120L)
+                    if (movedEnough || pauseBeat) {
                         fwdSamples.add(ClickFlowService.TouchSample(x, y, now))
-                        lastX = x; lastY = y
+                        if (movedEnough) { lastX = x; lastY = y }
                     }
                     if (fwdMoved) invalidate()
                     return true
@@ -2704,6 +3234,25 @@ class EditLayerView(
                     fwdMoved = false
                     fwdClearedSelection = false
                     val upTime = SystemClock.uptimeMillis()
+                    if (overlay.recordPathMode) {
+                        if (e.actionMasked == MotionEvent.ACTION_UP && wasMoved) {
+                            val tail = fwdSamples.lastOrNull()
+                            if (tail == null || tail.x != x || tail.y != y || upTime > tail.tMs) {
+                                fwdSamples.add(ClickFlowService.TouchSample(x, y, upTime))
+                            }
+                            val snapshot = fwdSamples.toList()
+                            fwdSamples.clear()
+                            invalidate()
+                            overlay.onPathRecorded(snapshot, w, h)
+                        } else {
+                            fwdSamples.clear()
+                            invalidate()
+                            if (e.actionMasked == MotionEvent.ACTION_UP) {
+                                svc.toastX("滑动太短，请按住拖动录制")
+                            }
+                        }
+                        return true
+                    }
                     if (e.actionMasked == MotionEvent.ACTION_UP && (!hadSel || wasMoved)) {
                         val tail = fwdSamples.lastOrNull()
                         if (tail == null || tail.x != x || tail.y != y || upTime > tail.tMs) {

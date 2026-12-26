@@ -51,6 +51,87 @@ class ClickFlowService : AccessibilityService() {
         var instance: ClickFlowService? = null
             private set
 
+        data class TimedStrokeStage(
+            val points: List<Pair<Float, Float>>,
+            val durationMs: Long
+        )
+
+        /**
+         * 将点列与每段时长切分为可链式派发的 Stroke 阶段。
+         * - 少段数（手动编辑拖动，≤ maxStages）保留每段精确时长；
+         * - 高密度录轨（> maxStages）保留停顿段（≥ 120ms），并对连续滑动子段按时长比例合并，避免 IPC 回调抖动。
+         */
+        internal fun buildTimedStrokeStages(
+            points: List<Pair<Float, Float>>,
+            segDurs: List<Long>,
+            maxStages: Int = 12
+        ): List<TimedStrokeStage> {
+            if (points.size < 2 || segDurs.size != points.size - 1) return emptyList()
+            val normDurs = segDurs.map { it.coerceIn(1L, 60_000L) }
+            if (normDurs.size == 1) {
+                return listOf(TimedStrokeStage(points.toList(), normDurs[0]))
+            }
+            if (normDurs.size <= maxStages) {
+                return normDurs.indices.map { i ->
+                    TimedStrokeStage(listOf(points[i], points[i + 1]), normDurs[i])
+                }
+            }
+            val runs = ArrayList<Pair<Boolean, List<Int>>>()
+            var curPause = normDurs[0] >= 120L
+            var curList = ArrayList<Int>()
+            for (i in normDurs.indices) {
+                val isPause = normDurs[i] >= 120L
+                if (i > 0 && (isPause || curPause)) {
+                    runs.add(curPause to curList)
+                    curList = ArrayList()
+                    curPause = isPause
+                }
+                curList.add(i)
+            }
+            if (curList.isNotEmpty()) runs.add(curPause to curList)
+
+            val moveRuns = runs.filter { !it.first }
+            val pauseCount = runs.count { it.first }
+            val moveBudget = (maxStages - pauseCount).coerceAtLeast(moveRuns.size.coerceAtLeast(1))
+            val totalMoveDur = moveRuns.sumOf { (_, idxs) -> idxs.sumOf { normDurs[it] } }.coerceAtLeast(1L)
+
+            val stages = ArrayList<TimedStrokeStage>()
+            for ((isPause, idxs) in runs) {
+                if (isPause) {
+                    val i = idxs[0]
+                    stages.add(TimedStrokeStage(listOf(points[i], points[i + 1]), normDurs[i]))
+                    continue
+                }
+                val runDur = idxs.sumOf { normDurs[it] }.coerceAtLeast(1L)
+                val targetChunks = ((moveBudget.toDouble() * runDur.toDouble() / totalMoveDur.toDouble())
+                    .let { kotlin.math.round(it).toInt() })
+                    .coerceIn(1, idxs.size)
+                val chunkTargetDur = (runDur.toDouble() / targetChunks.toDouble()).coerceAtLeast(1.0)
+                var pos = 0
+                var remainingChunks = targetChunks
+                while (pos < idxs.size) {
+                    val chunkPts = ArrayList<Pair<Float, Float>>()
+                    val firstIdx = idxs[pos]
+                    chunkPts.add(points[firstIdx])
+                    var accDur = 0L
+                    while (pos < idxs.size) {
+                        val idx = idxs[pos]
+                        val d = normDurs[idx]
+                        val leftAfter = idxs.size - (pos + 1)
+                        chunkPts.add(points[idx + 1])
+                        accDur += d
+                        pos++
+                        if (remainingChunks <= 1) continue
+                        if (leftAfter < remainingChunks - 1) break
+                        if (accDur >= chunkTargetDur) break
+                    }
+                    stages.add(TimedStrokeStage(chunkPts, accDur.coerceIn(1L, 60_000L)))
+                    remainingChunks--
+                }
+            }
+            return stages
+        }
+
         internal fun analyzeForwardedGesture(
             samples: List<TouchSample>,
             moved: Boolean,
@@ -1214,6 +1295,72 @@ class ClickFlowService : AccessibilityService() {
         return null
     }
 
+    data class BurstCapture(
+        val frames: List<Bitmap>,
+        val screenWidth: Int,
+        val screenHeight: Int,
+        val cropRect: Rect,
+        val isRealtime: Boolean
+    )
+
+    /**
+     * 动态快照多帧连拍：
+     *  - 已授权 MediaProjection：启用实时流回调，约 1s 内抓 15~30 帧（仅裁剪采样框区域，低内存零卡顿）
+     *  - 未授权投影（Android 11+）：自动退化为无障碍 takeScreenshot 低帧率连拍（约 4 帧）
+     */
+    suspend fun captureBurst(
+        rectNorm: android.graphics.RectF,
+        durationMs: Long = 1000L,
+        maxFrames: Int = 30,
+        onProgress: ((Int) -> Unit)? = null
+    ): BurstCapture? {
+        captureError = null
+        val g = grabber
+        if (g != null && g.isReady) {
+            val br = withContext(Dispatchers.IO) {
+                g.grabBurst(rectNorm, durationMs = durationMs, maxFrames = maxFrames, onProgress = onProgress)
+            }
+            if (br != null && br.frames.isNotEmpty()) {
+                return BurstCapture(br.frames, br.screenWidth, br.screenHeight, br.cropRect, isRealtime = true)
+            }
+            captureError = g.error ?: "投影实时连拍失败"
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val targetFallback = 4
+            val frames = ArrayList<Bitmap>(targetFallback)
+            var sw = 0
+            var sh = 0
+            var cropRect: Rect? = null
+            for (i in 0 until targetFallback) {
+                val full = capture(timeoutMs = 2000L) ?: break
+                try {
+                    if (sw == 0 || sh == 0) {
+                        sw = full.width
+                        sh = full.height
+                        val l = Math.round(rectNorm.left * sw).coerceIn(0, sw - 1)
+                        val t = Math.round(rectNorm.top * sh).coerceIn(0, sh - 1)
+                        val r = Math.round(rectNorm.right * sw).coerceIn(l + 1, sw)
+                        val b = Math.round(rectNorm.bottom * sh).coerceIn(t + 1, sh)
+                        cropRect = Rect(l, t, r, b)
+                    }
+                    val cr = cropRect!!
+                    if (cr.right <= full.width && cr.bottom <= full.height) {
+                        frames.add(Bitmap.createBitmap(full, cr.left, cr.top, cr.width(), cr.height()))
+                        onProgress?.invoke(frames.size)
+                    }
+                } finally {
+                    try { full.recycle() } catch (_: Throwable) {}
+                }
+            }
+            if (frames.isNotEmpty() && cropRect != null) {
+                return BurstCapture(frames, sw, sh, cropRect, isRealtime = false)
+            }
+        } else if (captureError == null) {
+            captureError = "Android 10 及以下需先到主页点「授权截图」（MediaProjection）"
+        }
+        return null
+    }
+
     /** 无障碍 takeScreenshot（Android 11+）：挂起到回调返回 (位图, 错误码)，失败位图为 null。 */
     @SuppressLint("NewApi")
     private suspend fun captureAccessibilityRaw(): Pair<Bitmap?, Int> {
@@ -1380,6 +1527,66 @@ class ClickFlowService : AccessibilityService() {
             val stroke = GestureDescription.StrokeDescription(path, 0, durMs.coerceIn(1L, 60_000L))
             val gesture = GestureDescription.Builder().addStroke(stroke).build()
             dispatchGesture(gesture, null, null)
+        } catch (t: Throwable) {
+            false
+        }
+    }
+
+    /** 沿点列按每段独立时间间隔滑动（支持手动多段变速拖动与手指录轨回放）。 */
+    fun swipeTimedPath(points: List<Pair<Float, Float>>, segDurs: List<Long>): Boolean {
+        val stages = buildTimedStrokeStages(points, segDurs)
+        if (stages.isEmpty()) return false
+        fun stagePath(pts: List<Pair<Float, Float>>): Path {
+            val path = Path()
+            val p0 = pts[0]
+            path.moveTo(p0.first, p0.second)
+            var moved = false
+            for (i in 1 until pts.size) {
+                val pt = pts[i]
+                val dx = pt.first - pts[i - 1].first
+                val dy = pt.second - pts[i - 1].second
+                if (dx * dx + dy * dy >= 0.25f) moved = true
+                path.lineTo(pt.first, pt.second)
+            }
+            if (!moved) path.lineTo(p0.first + 0.5f, p0.second + 0.5f)
+            return path
+        }
+        return try {
+            if (stages.size == 1) {
+                val st = stages[0]
+                val stroke = GestureDescription.StrokeDescription(
+                    stagePath(st.points),
+                    0L,
+                    st.durationMs.coerceIn(1L, 60_000L)
+                )
+                return dispatchGesture(GestureDescription.Builder().addStroke(stroke).build(), null, null)
+            }
+            fun dispatchFrom(index: Int, prevStroke: GestureDescription.StrokeDescription?): Boolean {
+                val st = stages[index]
+                val willContinue = index < stages.lastIndex
+                val path = stagePath(st.points)
+                val dur = st.durationMs.coerceIn(1L, 60_000L)
+                val stroke = if (prevStroke == null) {
+                    GestureDescription.StrokeDescription(path, 0L, dur, willContinue)
+                } else {
+                    prevStroke.continueStroke(path, 0L, dur, willContinue)
+                }
+                return dispatchGesture(
+                    GestureDescription.Builder().addStroke(stroke).build(),
+                    if (!willContinue) null else object : GestureResultCallback() {
+                        override fun onCompleted(gestureDescription: GestureDescription?) {
+                            uiHandler.post {
+                                try {
+                                    dispatchFrom(index + 1, stroke)
+                                } catch (_: Throwable) {
+                                }
+                            }
+                        }
+                    },
+                    null
+                )
+            }
+            dispatchFrom(0, null)
         } catch (t: Throwable) {
             false
         }

@@ -484,19 +484,21 @@ class ClickFlowFunctionalTest {
         )
 
         val restored = Flow.fromJson(JSONObject(f.toJson().toString()))
-        val pathCard = restored.program[0].body[0]
-        assertEquals("path", pathCard.type)
-        assertEquals(listOf(PointRefs.abs("p1"), PointRefs.abs("p2"), PointRefs.abs("p3")), pathCard.ptPath)
-        assertEquals(300, pathCard.dur) // dur < 1 fixed to 300 for path
+        val dragCard = restored.program[0].body[0]
+        assertEquals("drag", dragCard.type) // legacy "path" auto-normalized to unified "drag"
+        assertEquals(listOf(PointRefs.abs("p1"), PointRefs.abs("p2"), PointRefs.abs("p3")), dragCard.ptPath)
+        assertEquals(listOf(150, 150), dragCard.segDurs)
+        assertEquals(300, dragCard.dur) // dur < 1 fixed to 300 and evenly split across 2 segments
 
         val funcCard = restored.program[0].body[1]
         assertEquals("func", funcCard.type)
         assertEquals("fn_abc123", funcCard.funcId)
 
-        // Delete p2 and verify ptPath filters out deleted point while keeping valid ones
+        // Delete p2 and verify ptPath filters out deleted point while keeping segDurs aligned
         restored.points.removeAll { it.id == "p2" }
         Flow.sanitizeReferences(restored)
         assertEquals(listOf(PointRefs.abs("p1"), PointRefs.abs("p3")), restored.program[0].body[0].ptPath)
+        assertEquals(1, restored.program[0].body[0].segDurs.size)
     }
 
     @Test
@@ -958,6 +960,377 @@ class ClickFlowFunctionalTest {
         assertTrue(texts.contains("else drag"))
         assertTrue(texts.contains("else click"))
         assertTrue(texts.any { it.contains("瞄准点未在前文检测") })
+        assertTrue(texts.contains("新建为 func"))
+        assertTrue(texts.contains("完成"))
+        assertTrue(texts.contains("末尾区域 · 拖到此处追加"))
+        assertTrue(countViewsOfType<ScratchBranchChainLayout>(act.window.decorView) >= 1)
+        assertTrue(countViewsOfType<ScratchActionIconView>(act.window.decorView) >= 3)
+        val detachBtn = findViewByTag(act.window.decorView, "detach_arm_btn")
+        assertNotNull(detachBtn)
+    }
+
+    @Test
+    fun `detached branch tails serialize cleanly and normalize mid-chain recombination`() {
+        val cIf = Card(type = "if", snapId = "s1")
+        val cElif1 = Card(type = "elif", snapId = "s2")
+        val cElif2 = Card(type = "elif", snapId = "s3")
+        val cDetachedElse = Card(type = "elseClick", ptA = PointRefs.abs("p1"), detached = true)
+
+        val f = Flow(name = "拆出重组", program = mutableListOf(cIf, cElif1, cElif2, cDetachedElse))
+        val restored = Flow.fromJson(JSONObject(f.toJson().toString()))
+        assertFalse(restored.program[1].detached)
+        assertTrue(restored.program[3].detached)
+
+        // chainEnd stops before detached card
+        assertEquals(3, CardRules.chainEnd(restored.program, 0))
+        // detached card does not block removal of preceding block
+        assertTrue(CardRules.removalOk(restored.program, 2))
+        // detached tail can be placed standalone anywhere
+        assertTrue(CardRules.insertOk(listOf(Card(type = "tap")), 1, Card(type = "elseClick", detached = true)))
+
+        // Mid-chain drop normalization:
+        val chain = listOf(Card(type = "if"), Card(type = "elif"), Card(type = "elif"))
+        // elif / elseClickIf dropped at index 2 stays at index 2 (middle)
+        val (midPos, midAdj) = CardRules.normalizeBranchDropIndex(chain, 2, Card(type = "elseClickIf"))
+        assertEquals(2, midPos)
+        assertFalse(midAdj)
+        // else / elseClick dropped at index 1 or 2 moves to end (index 3)
+        val (endPos, endAdj) = CardRules.normalizeBranchDropIndex(chain, 1, Card(type = "elseClick"))
+        assertEquals(3, endPos)
+        assertTrue(endAdj)
+        assertTrue(CardRules.insertOk(chain, 1, Card(type = "elseClick")))
+        // Existing attached else prevents duplicate else
+        val closedChain = listOf(Card(type = "if"), Card(type = "elif"), Card(type = "else"))
+        assertFalse(CardRules.insertOk(closedChain, 1, Card(type = "elseClick")))
+        val (beforeElsePos, beforeElseAdj) = CardRules.normalizeBranchDropIndex(closedChain, 3, Card(type = "elseClickIf"))
+        assertEquals(2, beforeElsePos)
+        assertTrue(beforeElseAdj)
+    }
+
+    @Test
+    fun `flowStore createFuncFromFlow clones script and snapshots without mutating source`() {
+        val store = FlowStore(context())
+        store.listFuncs().forEach { store.deleteFunc(it.id) }
+        val bmp = Bitmap.createBitmap(16, 16, Bitmap.Config.ARGB_8888)
+        bmp.eraseColor(Color.BLUE)
+        store.saveSnapshot(bmp, "src_snap.png")
+
+        val src = Flow(
+            name = "主脚本",
+            points = mutableListOf(Point("p1", "主点", 0.5f, 0.5f)),
+            snapshots = mutableListOf(Snapshot(id = "s1", name = "蓝块", file = "src_snap.png")),
+            program = mutableListOf(Card(type = "tap", ptA = PointRefs.abs("p1"), dur = 80))
+        )
+        val info = store.createFuncFromFlow("复用脚本", src, store.imgDir)
+        assertNotNull(info)
+        val loaded = store.loadFunc(info!!.id)!!
+        assertEquals("复用脚本", loaded.name)
+        assertEquals(1, loaded.points.size)
+        assertEquals(1, loaded.snapshots.size)
+        assertNotNull(store.loadSnapshotFrom(store.funcImgDir(info.id), "src_snap.png"))
+
+        // Mutating source flow does not mutate created func
+        src.points.clear()
+        val reloaded = store.loadFunc(info.id)!!
+        assertEquals(1, reloaded.points.size)
+        store.deleteFunc(info.id)
+    }
+
+    @Test
+    fun `scratchBranchChainLayout merges mixed container and leaf arms and computes intra-arm drop offsets`() {
+        val ctx = context()
+        val chain = ScratchBranchChainLayout(
+            context = ctx,
+            dp = 2f,
+            fillColor = ProgrammingActivity.COL_BRANCH,
+            strokeColor = 0xFFC2410C.toInt()
+        )
+        val h0 = View(ctx).apply { layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 60) }
+        val p0 = View(ctx).apply { layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 40) }
+        val h1 = View(ctx).apply { layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 50) }
+        val h2 = View(ctx).apply { layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 50) }
+        chain.addArm(h0, p0)
+        chain.addArm(h1, null)
+        chain.addArm(h2, null)
+        chain.measure(MeasureSpec.makeMeasureSpec(400, MeasureSpec.EXACTLY), MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED))
+        chain.layout(0, 0, 400, chain.measuredHeight)
+
+        assertEquals(3, chain.arms.size)
+        assertEquals(0, chain.intraArmInsertOffset(10f))
+        assertEquals(1, chain.intraArmInsertOffset(115f))
+        assertEquals(2, chain.intraArmInsertOffset(165f))
+        assertEquals(3, chain.intraArmInsertOffset(190f))
+        assertEquals(h1.top.toFloat(), chain.intraArmSeamY(1), 0.1f)
+        assertEquals(h2.top.toFloat(), chain.intraArmSeamY(2), 0.1f)
+    }
+
+    @Test
+    fun `unified drag migrates legacy fields preserves segDurs and supports recorded path`() {
+        val f = Flow.initial("统一拖动")
+        f.points.add(Point("p1", "起", 0.1f, 0.2f))
+        f.points.add(Point("p2", "中", 0.5f, 0.5f))
+        f.points.add(Point("p3", "终", 0.9f, 0.8f))
+        f.recordedPaths.add(
+            RecordedPath(
+                id = "path1",
+                name = "画Z字",
+                samples = mutableListOf(
+                    PathSample(0.1f, 0.2f, 0),
+                    PathSample(0.8f, 0.2f, 120),
+                    PathSample(0.2f, 0.8f, 340),
+                    PathSample(0.9f, 0.8f, 180)
+                )
+            )
+        )
+        // Legacy 2-point drag (no ptPath/segDurs)
+        val legacyDrag = Card(type = "drag", ptA = PointRefs.abs("p1"), ptB = PointRefs.abs("p3"), dur = 420)
+        // Multi-point drag with variable segment intervals
+        val varDrag = Card(
+            type = "drag",
+            ptPath = mutableListOf(PointRefs.abs("p1"), PointRefs.abs("p2"), PointRefs.abs("p3")),
+            segDurs = mutableListOf(120, 680),
+            dur = 800
+        )
+        // Recorded path drag
+        val recDrag = Card(type = "drag", recPathId = "path1", dur = 640)
+        f.program = mutableListOf(legacyDrag, varDrag, recDrag)
+
+        val restored = Flow.fromJson(JSONObject(f.toJson().toString()))
+        assertEquals(1, restored.recordedPaths.size)
+        assertEquals(640, restored.recordedPaths[0].totalDurationMs())
+
+        val rLegacy = restored.program[0]
+        assertEquals("drag", rLegacy.type)
+        assertEquals(listOf(PointRefs.abs("p1"), PointRefs.abs("p3")), rLegacy.effectiveDragPoints())
+        assertEquals(listOf(420), rLegacy.effectiveSegDurs())
+
+        val rVar = restored.program[1]
+        assertEquals(listOf(120, 680), rVar.segDurs)
+        assertEquals(800, rVar.dur)
+
+        val rRec = restored.program[2]
+        assertEquals("path1", rRec.recPathId)
+
+        // Removing recorded path clears dangling recPathId
+        restored.recordedPaths.clear()
+        Flow.sanitizeReferences(restored)
+        assertEquals("", restored.program[2].recPathId)
+    }
+
+    @Test
+    fun `simplifyPathSamples preserves start end pauses and caps points`() {
+        val raw = ArrayList<ClickFlowService.TouchSample>()
+        var t = 1000L
+        raw.add(ClickFlowService.TouchSample(100f, 200f, t))
+        // Dense move segment
+        for (i in 1..120) {
+            t += 10L
+            raw.add(ClickFlowService.TouchSample(100f + i * 5f, 200f, t))
+        }
+        // Pause beat >= 120ms
+        t += 260L
+        raw.add(ClickFlowService.TouchSample(700f, 200f, t))
+        // Final swipe down
+        t += 80L
+        raw.add(ClickFlowService.TouchSample(700f, 500f, t))
+
+        val simplified = Flow.simplifyPathSamples(raw, screenW = 1000f, screenH = 1000f, minDistPx = 8f, maxPoints = 40)
+        assertTrue(simplified.size in 3..40)
+        assertEquals(0.1f, simplified.first().x, 0.001f)
+        assertEquals(0.7f, simplified.last().x, 0.001f)
+        assertEquals(0.5f, simplified.last().y, 0.001f)
+        assertTrue("Expected pause >= 260ms preserved", simplified.any { it.dtMs >= 250 })
+        val totalDt = simplified.drop(1).sumOf { it.dtMs }
+        val rawDt = (raw.last().tMs - raw.first().tMs).toInt()
+        assertEquals(rawDt, totalDt)
+    }
+
+    @Test
+    fun `buildTimedStrokeStages keeps exact manual segments and coalesces dense recordings around pauses`() {
+        val manualPts = listOf(0f to 0f, 100f to 0f, 100f to 200f, 300f to 200f)
+        val manualDurs = listOf(150L, 600L, 250L)
+        val manualStages = ClickFlowService.buildTimedStrokeStages(manualPts, manualDurs)
+        assertEquals(3, manualStages.size)
+        assertEquals(listOf(150L, 600L, 250L), manualStages.map { it.durationMs })
+
+        // Dense recording with a 300ms pause in the middle
+        val densePts = ArrayList<Pair<Float, Float>>()
+        val denseDurs = ArrayList<Long>()
+        densePts.add(0f to 0f)
+        for (i in 1..20) {
+            densePts.add((i * 10f) to 0f)
+            denseDurs.add(20L)
+        }
+        densePts.add(200f to 0f)
+        denseDurs.add(300L) // pause
+        for (i in 1..20) {
+            densePts.add(200f to (i * 10f))
+            denseDurs.add(25L)
+        }
+        val stages = ClickFlowService.buildTimedStrokeStages(densePts, denseDurs, maxStages = 12)
+        assertTrue("Expected <= 12 stages, got ${stages.size}", stages.size <= 12)
+        assertTrue("Expected pause stage preserved", stages.any { it.durationMs == 300L })
+        assertEquals(denseDurs.sum(), stages.sumOf { it.durationMs })
+    }
+
+    @Test
+    fun `programming activity unifies drag palette and renders recorded path label`() {
+        val store = FlowStore(context())
+        val flow = Flow(
+            name = "统一拖动UI",
+            points = mutableListOf(Point("p1", "起", 0.2f, 0.2f), Point("p2", "终", 0.8f, 0.8f)),
+            recordedPaths = mutableListOf(
+                RecordedPath(
+                    id = "path1",
+                    name = "绕圈",
+                    samples = mutableListOf(PathSample(0.2f, 0.2f, 0), PathSample(0.8f, 0.8f, 500))
+                )
+            ),
+            program = mutableListOf(
+                Card(type = "drag", recPathId = "path1", dur = 500)
+            )
+        )
+        store.save(flow)
+
+        val act = Robolectric.buildActivity(ProgrammingActivity::class.java).setup().get()
+        val texts = collectTexts(act.window.decorView)
+        assertTrue(texts.contains("拖动"))
+        assertFalse("Separate 'path' palette item should be merged into 拖动", texts.contains("path"))
+        assertTrue(texts.any { it.contains("录轨·绕圈") })
+    }
+
+    @Test
+    fun `dynamicSnapshotAnalyzer chooses static mask or keyframes accurately`() {
+        val w = 20
+        val h = 10
+        val total = w * h
+
+        // 1. Fully static burst -> MODE_STATIC
+        val base = IntArray(total) { i -> if ((i % w) < 10) Color.rgb(30, 80, 200) else Color.rgb(240, 240, 240) }
+        val staticRes = DynamicSnapshotAnalyzer.analyzePixels(w, h, List(10) { base.copyOf() })
+        assertEquals(DynamicSnapshotAnalyzer.MODE_STATIC, staticRes.dynMode)
+        assertNull(staticRes.maskPixels)
+
+        // 2. 75% static + 25% glowing shimmer stripe -> MODE_MASK
+        val maskFrames = (0 until 12).map { fi ->
+            IntArray(total) { i ->
+                val x = i % w
+                if (x >= 15) {
+                    val v = if (fi % 2 == 0) 255 else 20
+                    Color.rgb(v, v, 0)
+                } else base[i]
+            }
+        }
+        val maskRes = DynamicSnapshotAnalyzer.analyzePixels(w, h, maskFrames)
+        assertEquals(DynamicSnapshotAnalyzer.MODE_MASK, maskRes.dynMode)
+        assertNotNull(maskRes.maskPixels)
+        assertTrue(maskRes.staticRatio in 0.70f..0.80f)
+        // Left static pixel kept (alpha 255), right dynamic pixel ignored (alpha 0)
+        assertEquals(255, Color.alpha(maskRes.maskPixels!![0]))
+        assertEquals(0, Color.alpha(maskRes.maskPixels!![17]))
+
+        // 3. Whole button cycles between distinct colors -> MODE_KEYFRAMES
+        val colors = listOf(
+            Color.rgb(230, 40, 40),
+            Color.rgb(40, 210, 80),
+            Color.rgb(40, 90, 235),
+            Color.rgb(235, 200, 30)
+        )
+        val kfFrames = (0 until 16).map { fi ->
+            val col = colors[fi % colors.size]
+            IntArray(total) { col }
+        }
+        val kfRes = DynamicSnapshotAnalyzer.analyzePixels(w, h, kfFrames, maxKeyframes = 6)
+        assertEquals(DynamicSnapshotAnalyzer.MODE_KEYFRAMES, kfRes.dynMode)
+        assertTrue("Expected 3..4 distinct keyframes, got ${kfRes.keyframeIndices.size}", kfRes.keyframeIndices.size in 3..4)
+    }
+
+    @Test
+    fun `snapshot json round trips dynamic mask and extra keyframe fields`() {
+        val snap = Snapshot(
+            id = "s1",
+            name = "闪光按钮",
+            file = "s1_main.png",
+            maskFile = "s1_mask.png",
+            extraFiles = mutableListOf("s1_alt1.png", "s1_alt2.png"),
+            dynMode = DynamicSnapshotAnalyzer.MODE_KEYFRAMES,
+            dynFrames = 28
+        )
+        val restored = Snapshot.fromJson(snap.toJson())
+        assertEquals("s1_mask.png", restored.maskFile)
+        assertEquals(listOf("s1_alt1.png", "s1_alt2.png"), restored.extraFiles)
+        assertEquals(DynamicSnapshotAnalyzer.MODE_KEYFRAMES, restored.dynMode)
+        assertEquals(28, restored.dynFrames)
+    }
+
+    @Test
+    fun `templateFinder mask ignores dynamic region and findMulti matches alternate keyframe`() {
+        val fw = 120
+        val fh = 80
+        val tw = 32
+        val th = 24
+        val tx = 44
+        val ty = 28
+
+        // Build textured button template (24x32) with dynamic top-right glow quadrant
+        val tpl = Bitmap.createBitmap(tw, th, Bitmap.Config.ARGB_8888)
+        val mask = Bitmap.createBitmap(tw, th, Bitmap.Config.ARGB_8888)
+        val screen = Bitmap.createBitmap(fw, fh, Bitmap.Config.ARGB_8888)
+        screen.eraseColor(Color.rgb(25, 25, 30))
+        for (y in 0 until th) {
+            for (x in 0 until tw) {
+                val baseCol = if ((x / 4 + y / 4) % 2 == 0) Color.rgb(40, 120, 220) else Color.rgb(230, 235, 245)
+                val isDyn = x >= 22 && y < 12
+                tpl.setPixel(x, y, baseCol)
+                mask.setPixel(x, y, if (isDyn) Color.TRANSPARENT else Color.WHITE)
+                // On screen, dynamic corner flashes bright magenta
+                screen.setPixel(tx + x, ty + y, if (isDyn) Color.rgb(255, 0, 255) else baseCol)
+            }
+        }
+        val finder = TemplateFinder(screen)
+        val roi = Rect(0, 0, fw, fh)
+        val unmasked = finder.find(tpl, roi, emptyList(), threshold = 0.85f, mask = null)
+        val masked = finder.find(tpl, roi, emptyList(), threshold = 0.85f, mask = mask)
+        assertNotNull(masked)
+        assertEquals(tx, masked!!.left)
+        assertEquals(ty, masked.top)
+        assertTrue("Masked match (${masked.conf}) should be near 1.0", masked.conf >= 0.98f)
+        assertTrue("Masked match should beat unmasked (${unmasked?.conf})", masked.conf > (unmasked?.conf ?: 0f))
+
+        // findMulti: primary wrong color, alternate matches screen exactly
+        val wrongTpl = Bitmap.createBitmap(tw, th, Bitmap.Config.ARGB_8888).apply { eraseColor(Color.rgb(220, 50, 50)) }
+        val altTpl = Bitmap.createBitmap(tw, th, Bitmap.Config.ARGB_8888)
+        for (y in 0 until th) for (x in 0 until tw) altTpl.setPixel(x, y, screen.getPixel(tx + x, ty + y))
+        val multiHit = finder.findMulti(wrongTpl, listOf(altTpl), mask = null, roi = roi, masks = emptyList(), threshold = 0.90f)
+        assertNotNull(multiHit)
+        assertEquals(tx, multiHit!!.left)
+        assertEquals(ty, multiHit.top)
+        assertTrue(multiHit.conf >= 0.98f)
+    }
+
+    private inline fun <reified T : View> countViewsOfType(root: View): Int {
+        var count = 0
+        val stack = ArrayDeque<View>()
+        stack.add(root)
+        while (stack.isNotEmpty()) {
+            val v = stack.removeLast()
+            if (v is T) count++
+            if (v is ViewGroup) {
+                for (i in 0 until v.childCount) stack.add(v.getChildAt(i))
+            }
+        }
+        return count
+    }
+
+    private fun findViewByTag(v: View, tag: String): View? {
+        if (v.tag == tag) return v
+        if (v is ViewGroup) {
+            for (i in 0 until v.childCount) {
+                val found = findViewByTag(v.getChildAt(i), tag)
+                if (found != null) return found
+            }
+        }
+        return null
     }
 
     private fun collectTexts(v: View): List<String> {
