@@ -39,8 +39,8 @@ object BarUi {
     /** 胶囊底：半透明磨砂深底 + 细亮边，尽量减少遮挡同时保持清晰边界 */
     fun capsule(ctx: Context, radiusDp: Float = 18f): GradientDrawable = GradientDrawable().apply {
         cornerRadius = barPx(ctx, radiusDp).toFloat()
-        setColor(BG)
-        setStroke(px(ctx, 1).coerceAtLeast(1), BG_STROKE)
+        setColor(0xDC0B1220.toInt())
+        setStroke(px(ctx, 1).coerceAtLeast(1), 0x4D94A3B8)
     }
 
     /** 组间细分隔线：紧凑分组 */
@@ -154,74 +154,230 @@ object BarUi {
     fun grip(ctx: Context): GripView = GripView(ctx)
 
     /**
-     * 运行/暂停按钮：自绘蓝色圆 + 几何居中的三角形 / 双竖条。
-     * 不用 "▶"/"⏸" 字符，避免字形自带边距导致视觉偏左/偏上。
+     * 初始态悬浮球运行/暂停按钮：
+     * - 待机（开始）：深邃钴蓝渐变圆盘 + 浅天蓝光晕外环 + 顶部玻璃高光 + 圆角几何居中播放三角
+     * - 运行（暂停）：暖琥珀橙红渐变圆盘 + 轻呼吸脉冲外环 + 圆润双胶囊暂停条
+     * - 支持点击与长按按压缩放反馈
      */
-    class PlayPauseView(ctx: Context, sizeDp: Int = 30) : View(ctx) {
+    class PlayPauseView(ctx: Context, sizeDp: Int = 34) : View(ctx) {
         private val dp = resources.displayMetrics.density * barScale(ctx)
         private val sizePx = barPx(ctx, sizeDp)
         private var running = false
-        private val circle = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = ACCENT
-            style = Paint.Style.FILL
-        }
-        private val ring = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = 0x80FFFFFF.toInt()
+        private var pulsePhase = 0f
+        private var pulseAnim: android.animation.ValueAnimator? = null
+
+        private val haloPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
-            strokeWidth = 1.2f * dp
         }
-        private val glyph = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = TEXT
+        private val discPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.FILL
         }
+        private val rimPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = 1.1f * dp
+        }
+        private val sheenPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
+        }
+        private val shadowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = 0x38090D16.toInt()
+            style = Paint.Style.FILL
+        }
+        private val glyphPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
+            style = Paint.Style.FILL
+        }
+        private val playGlyphPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
+            style = Paint.Style.FILL
+            pathEffect = android.graphics.CornerPathEffect(1.9f * dp)
+        }
+        private val playShadowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = 0x38090D16.toInt()
+            style = Paint.Style.FILL
+            pathEffect = android.graphics.CornerPathEffect(1.9f * dp)
+        }
+        private val playPath = android.graphics.Path()
+        private val sheenOval = android.graphics.RectF()
+        private val barRect = android.graphics.RectF()
+
+        private var idleShader: android.graphics.LinearGradient? = null
+        private var runShader: android.graphics.LinearGradient? = null
+        private var sheenShader: android.graphics.LinearGradient? = null
+        private var lastShaderSize = -1
 
         init {
             layoutParams = LinearLayout.LayoutParams(sizePx, sizePx)
+            contentDescription = "点击开始或暂停，长按设置运行轮数与终止条件"
         }
 
         fun setRunning(b: Boolean) {
             if (running != b) {
                 running = b
+                updatePulse()
                 invalidate()
             }
+        }
+
+        private fun updatePulse() {
+            if (running && isAttachedToWindow) {
+                if (pulseAnim == null) {
+                    pulseAnim = android.animation.ValueAnimator.ofFloat(0f, 1f).apply {
+                        duration = 1050L
+                        repeatCount = android.animation.ValueAnimator.INFINITE
+                        repeatMode = android.animation.ValueAnimator.REVERSE
+                        addUpdateListener {
+                            pulsePhase = it.animatedValue as Float
+                            invalidate()
+                        }
+                        start()
+                    }
+                }
+            } else {
+                pulseAnim?.cancel()
+                pulseAnim = null
+                pulsePhase = 0f
+            }
+        }
+
+        override fun onAttachedToWindow() {
+            super.onAttachedToWindow()
+            updatePulse()
+        }
+
+        override fun onDetachedFromWindow() {
+            pulseAnim?.cancel()
+            pulseAnim = null
+            super.onDetachedFromWindow()
+        }
+
+        override fun onTouchEvent(event: android.view.MotionEvent): Boolean {
+            when (event.actionMasked) {
+                android.view.MotionEvent.ACTION_DOWN -> {
+                    animate().cancel()
+                    animate().scaleX(0.90f).scaleY(0.90f).setDuration(90L).start()
+                }
+                android.view.MotionEvent.ACTION_UP, android.view.MotionEvent.ACTION_CANCEL -> {
+                    animate().cancel()
+                    animate().scaleX(1f).scaleY(1f).setDuration(140L).start()
+                }
+            }
+            return super.onTouchEvent(event)
         }
 
         override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
             setMeasuredDimension(sizePx, sizePx)
         }
 
+        private fun ensureShaders(cx: Float, cy: Float, rad: Float) {
+            val key = (rad * 100).toInt()
+            if (lastShaderSize == key && idleShader != null) return
+            lastShaderSize = key
+            idleShader = android.graphics.LinearGradient(
+                cx - rad * 0.7f, cy - rad * 0.85f,
+                cx + rad * 0.7f, cy + rad * 0.85f,
+                intArrayOf(0xFF38BDF8.toInt(), 0xFF2563EB.toInt(), 0xFF1E40AF.toInt()),
+                floatArrayOf(0f, 0.52f, 1f),
+                android.graphics.Shader.TileMode.CLAMP
+            )
+            runShader = android.graphics.LinearGradient(
+                cx - rad * 0.7f, cy - rad * 0.85f,
+                cx + rad * 0.7f, cy + rad * 0.85f,
+                intArrayOf(0xFFFBBF24.toInt(), 0xFFF97316.toInt(), 0xFFEA580C.toInt()),
+                floatArrayOf(0f, 0.45f, 1f),
+                android.graphics.Shader.TileMode.CLAMP
+            )
+            sheenShader = android.graphics.LinearGradient(
+                cx, cy - rad,
+                cx, cy + rad * 0.1f,
+                intArrayOf(0x52FFFFFF, 0x00FFFFFF),
+                null,
+                android.graphics.Shader.TileMode.CLAMP
+            )
+        }
+
         override fun onDraw(canvas: Canvas) {
             val cx = width / 2f
             val cy = height / 2f
-            val rad = width / 2f - 0.5f * dp
-            circle.color = if (running) ACCENT_RUN else ACCENT
-            canvas.drawCircle(cx, cy, rad, circle)
-            canvas.drawCircle(cx, cy, rad - 0.6f * dp, ring)
-            if (!running) {
-                // 三角形顶点让几何重心落在圆心（左移 a、右尖 2a）
-                val a = 4.2f * dp
-                val b = 5.4f * dp
-                val p = android.graphics.Path().apply {
-                    moveTo(cx - a + 0.6f * dp, cy - b)
-                    lineTo(cx - a + 0.6f * dp, cy + b)
-                    lineTo(cx + 2f * a + 0.6f * dp, cy)
-                    close()
-                }
-                canvas.drawPath(p, glyph)
+            val outer = minOf(width, height) / 2f
+            val discRad = (outer - 2.6f * dp).coerceAtLeast(4f)
+            ensureShaders(cx, cy, discRad)
+
+            // 1. 外环柔光晕（运行态呼吸脉冲；待机态微光环）
+            if (running) {
+                val alpha = (48 + (42 * (1f - pulsePhase)).toInt()).coerceIn(20, 110)
+                haloPaint.color = android.graphics.Color.argb(alpha, 251, 146, 60)
+                haloPaint.strokeWidth = (1.5f + 1.0f * pulsePhase) * dp
+                canvas.drawCircle(cx, cy, discRad + (1.1f + 0.9f * pulsePhase) * dp, haloPaint)
             } else {
-                val bw = 3.4f * dp
-                val bh = 11f * dp
-                val gap = 3.4f * dp
+                haloPaint.color = 0x3D38BDF8
+                haloPaint.strokeWidth = 1.4f * dp
+                canvas.drawCircle(cx, cy, discRad + 1.1f * dp, haloPaint)
+            }
+
+            // 2. 主渐变圆盘
+            discPaint.shader = if (running) runShader else idleShader
+            canvas.drawCircle(cx, cy, discRad, discPaint)
+
+            // 3. 顶部玻璃柔和高光
+            sheenPaint.shader = sheenShader
+            sheenOval.set(
+                cx - discRad * 0.72f,
+                cy - discRad * 0.90f,
+                cx + discRad * 0.72f,
+                cy + discRad * 0.15f
+            )
+            canvas.drawOval(sheenOval, sheenPaint)
+
+            // 4. 细腻内描边
+            rimPaint.color = if (running) 0x70FED7AA else 0x66BAE6FD
+            canvas.drawCircle(cx, cy, discRad - 0.55f * dp, rimPaint)
+
+            // 5. 图标主体（圆角播放三角 / 胶囊双暂停条）
+            if (!running) {
+                val leftOff = -3.8f * dp
+                val rightOff = 5.4f * dp
+                val halfH = 5.8f * dp
+                val xShift = 0.35f * dp
+
+                // 轻投影提升立体层次
+                playPath.reset()
+                playPath.moveTo(cx + leftOff + xShift, cy - halfH + 0.7f * dp)
+                playPath.lineTo(cx + leftOff + xShift, cy + halfH + 0.7f * dp)
+                playPath.lineTo(cx + rightOff + xShift, cy + 0.7f * dp)
+                playPath.close()
+                canvas.drawPath(playPath, playShadowPaint)
+
+                playPath.reset()
+                playPath.moveTo(cx + leftOff + xShift, cy - halfH)
+                playPath.lineTo(cx + leftOff + xShift, cy + halfH)
+                playPath.lineTo(cx + rightOff + xShift, cy)
+                playPath.close()
+                canvas.drawPath(playPath, playGlyphPaint)
+            } else {
+                val bw = 3.0f * dp
+                val bh = 10.6f * dp
+                val gap = 3.2f * dp
+                val r = bw / 2f
                 val l = cx - gap / 2f - bw
-                val r = cx + gap / 2f
-                val rad = 1.2f * dp
-                canvas.drawRoundRect(android.graphics.RectF(l, cy - bh / 2f, l + bw, cy + bh / 2f), rad, rad, glyph)
-                canvas.drawRoundRect(android.graphics.RectF(r, cy - bh / 2f, r + bw, cy + bh / 2f), rad, rad, glyph)
+                val rr = cx + gap / 2f
+                val top = cy - bh / 2f
+                val bot = cy + bh / 2f
+
+                barRect.set(l, top + 0.7f * dp, l + bw, bot + 0.7f * dp)
+                canvas.drawRoundRect(barRect, r, r, shadowPaint)
+                barRect.set(rr, top + 0.7f * dp, rr + bw, bot + 0.7f * dp)
+                canvas.drawRoundRect(barRect, r, r, shadowPaint)
+
+                barRect.set(l, top, l + bw, bot)
+                canvas.drawRoundRect(barRect, r, r, glyphPaint)
+                barRect.set(rr, top, rr + bw, bot)
+                canvas.drawRoundRect(barRect, r, r, glyphPaint)
             }
         }
     }
 
-    fun playPause(ctx: Context, sizeDp: Int = 30): PlayPauseView = PlayPauseView(ctx, sizeDp)
+    fun playPause(ctx: Context, sizeDp: Int = 34): PlayPauseView = PlayPauseView(ctx, sizeDp)
 
     /**
      * 撤回 / 重做按钮：自绘左箭头（←）/ 右箭头（→），对应 Ctrl+Z / Ctrl+Shift+Z。

@@ -85,6 +85,11 @@ class EditOverlay(private val svc: ClickFlowService, private val store: FlowStor
     /** 临时采样框（归一化 left,top,right,bottom） */
     var tempSampleActive = false
     var sampleRect = RectF(0.15f, 0.42f, 0.85f, 0.54f)
+    var activeSampleTemplate: SnapshotTemplate? = null
+
+    /** 快照批量设置选中项 */
+    private var snapshotBatchMode = false
+    private val snapshotBatchSelected = LinkedHashSet<String>()
 
     /** 删除模式：点亮「删除」后点画布上的点/相对锚点直接删除，与采样互斥 */
     var deleteMode = false
@@ -293,28 +298,32 @@ class EditOverlay(private val svc: ClickFlowService, private val store: FlowStor
         btn.setOnClickListener { onTap() }
     }
 
-    /** 中间动作键按状态切换：空闲 采样/快照/录轨 ↔ 采样中 取消/拍摄/动拍 ↔ 预览 取消/保存 */
+    /** 中间动作键按状态切换：空闲 采样/快照/录轨 ↔ 采样中 取消/拍摄/动拍/模板 ↔ 预览 取消/保存 */
     private fun refreshToolbar() {
         when {
             tempSampleActive -> {
                 setAction(actionBtn1, "取消") { cancelSampling() }
                 setAction(actionBtn2, "拍摄") { doCapture() }
                 setAction(recPathBtn, "动拍") { doBurstCapture() }
+                setAction(deleteBtn, "模板") { chooseSamplingTemplate(onPicked = { tpl -> applySamplingTemplate(tpl) }) }
             }
             previewId != null -> {
                 setAction(actionBtn1, "取消") { exitPreview(false) }
                 setAction(actionBtn2, "保存") { exitPreview(true) }
                 setAction(recPathBtn, "录轨") { toggleRecordPathMode() }
+                setAction(deleteBtn, "删除") { toggleDeleteMode() }
             }
             recordPathMode -> {
                 setAction(actionBtn1, "取消") { exitRecordPathMode() }
                 setAction(actionBtn2, "轨迹") { openRecordedPathList() }
                 setAction(recPathBtn, "录轨") { toggleRecordPathMode() }
+                setAction(deleteBtn, "删除") { toggleDeleteMode() }
             }
             else -> {
                 setAction(actionBtn1, "采样") { startSampling() }
                 setAction(actionBtn2, "快照") { openSnapshotList() }
                 setAction(recPathBtn, "录轨") { toggleRecordPathMode() }
+                setAction(deleteBtn, "删除") { toggleDeleteMode() }
             }
         }
         fun styleTogglePill(btn: TextView?, active: Boolean, color: Int) {
@@ -342,10 +351,11 @@ class EditOverlay(private val svc: ClickFlowService, private val store: FlowStor
         }
         if (tempSampleActive) {
             styleTogglePill(recPathBtn, true, 0xFFD97706.toInt())
+            styleTogglePill(deleteBtn, activeSampleTemplate != null, 0xFF7C3AED.toInt())
         } else {
             styleTogglePill(recPathBtn, recordPathMode, 0xFF059669.toInt())
+            styleTogglePill(deleteBtn, deleteMode, 0xFFDC2626.toInt())
         }
-        styleTogglePill(deleteBtn, deleteMode, 0xFFDC2626.toInt())
     }
 
     private fun clearPathPreview() {
@@ -576,23 +586,124 @@ class EditOverlay(private val svc: ClickFlowService, private val store: FlowStor
         if (!layerHidden) layer?.invalidate()
     }
 
-    private fun startSampling() {
+    private fun applySamplingTemplate(tpl: SnapshotTemplate?) {
+        activeSampleTemplate = tpl
+        sampleRect = if (tpl != null) {
+            RectF(
+                tpl.tx.coerceIn(0f, 0.96f),
+                tpl.ty.coerceIn(0f, 0.96f),
+                (tpl.tx + tpl.tw).coerceIn(0.04f, 1f),
+                (tpl.ty + tpl.th).coerceIn(0.04f, 1f)
+            )
+        } else {
+            RectF(0.15f, 0.42f, 0.85f, 0.54f)
+        }
+        refreshToolbar()
+        layer?.invalidate()
+    }
+
+    private fun startSampling(presetTemplate: SnapshotTemplate? = null) {
         if (tempSampleActive) return
         closeAllPanels()
+        val tpls = if (presetTemplate == null) store.listSnapshotTemplates() else emptyList()
+        if (presetTemplate == null && tpls.isNotEmpty()) {
+            chooseSamplingTemplate { chosen ->
+                enterSamplingState(chosen)
+            }
+            return
+        }
+        enterSamplingState(presetTemplate)
+    }
+
+    private fun enterSamplingState(tpl: SnapshotTemplate?) {
         pushUndo()
         deleteMode = false
         recordPathMode = false
         pendingRecordedPath = null
         tempSampleActive = true
-        sampleRect = RectF(0.15f, 0.42f, 0.85f, 0.54f)
-        refreshToolbar()
-        layer?.invalidate()
+        applySamplingTemplate(tpl)
+        if (tpl != null) {
+            svc.toastX("已套用模板「${tpl.name}」：蓝框=查找范围，半透明点=预设瞄准点")
+        }
+    }
+
+    private fun chooseSamplingTemplate(onPicked: (SnapshotTemplate?) -> Unit) {
+        val tpls = store.listSnapshotTemplates()
+        val pal = popupPalette()
+        closeInputDialog()
+        val d = svc.resources.displayMetrics.density
+        fun px(v: Float) = (v * d + 0.5f).toInt()
+        val (swi, shi) = svc.displaySize()
+        val root = FrameLayout(svc).apply {
+            setBackgroundColor(pal.scrim)
+            setPadding(px(14f), px(36f), px(14f), px(20f))
+            isClickable = true
+            setOnClickListener { removePicker() }
+        }
+        val card = PopupCardLayout(svc, (shi * 0.72f).toInt()).apply {
+            background = GradientDrawable().apply {
+                cornerRadius = px(18f).toFloat()
+                setColor(pal.cardBg)
+                setStroke(px(1.3f).coerceAtLeast(1), pal.cardStroke)
+            }
+            setPadding(px(16f), px(14f), px(16f), px(12f))
+            isClickable = true
+            setOnClickListener { }
+        }
+        fun tv(s: String, size: Float, color: Int, bold: Boolean = false): TextView = TextView(svc).apply {
+            text = s; textSize = size; setTextColor(color)
+            if (bold) setTypeface(typeface, android.graphics.Typeface.BOLD)
+            includeFontPadding = false
+        }
+        val head = LinearLayout(svc).apply {
+            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; setPadding(0, 0, 0, px(10f))
+        }
+        head.addView(tv("选择快照模板 / 采样方式", 15.5f, pal.text, true), LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        head.addView(tv("✕", 14f, pal.sub, true).apply {
+            gravity = Gravity.CENTER; minWidth = px(28f); minHeight = px(28f)
+            setOnClickListener { removePicker() }
+        })
+        card.addView(head)
+        card.addView(View(svc).apply { setBackgroundColor(pal.divider) },
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, px(1f).coerceAtLeast(1)))
+        val list = LinearLayout(svc).apply { orientation = LinearLayout.VERTICAL; setPadding(0, px(6f), 0, px(6f)) }
+        fun addChoice(label: String, tpl: SnapshotTemplate?) {
+            list.addView(tv(label, 13f, pal.choiceFg, true).apply {
+                setPadding(px(12f), px(10f), px(12f), px(10f))
+                background = GradientDrawable().apply {
+                    cornerRadius = px(10f).toFloat()
+                    setColor(pal.choiceBg)
+                    setStroke(px(1.1f).coerceAtLeast(1), pal.choiceStroke)
+                }
+                setOnClickListener {
+                    removePicker()
+                    onPicked(tpl)
+                }
+            }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = px(7f)
+            })
+        }
+        addChoice("自由采样（默认居中取景框）", null)
+        for (tpl in tpls) {
+            addChoice("模板「${tpl.name}」 · ${tpl.rels.size}瞄准点 · 阈值${fmtNum(tpl.threshold * 100f)}%", tpl)
+        }
+        val sc = BoundedScrollView(svc, (shi * 0.48f).toInt()).apply { addView(list) }
+        card.scrollBody = sc
+        card.addView(sc)
+        val cardW = min((swi * 0.85f).toInt(), px(390f))
+        root.addView(card, FrameLayout.LayoutParams(cardW, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER))
+        removePicker()
+        try {
+            wm.addView(root, panelLp())
+            pickerPanel = root
+        } catch (_: Throwable) {}
     }
 
     fun cancelSampling() {
         if (!tempSampleActive) return
         pushUndo()
         tempSampleActive = false
+        activeSampleTemplate = null
         refreshToolbar()
         layer?.invalidate()
     }
@@ -973,19 +1084,26 @@ class EditOverlay(private val svc: ClickFlowService, private val store: FlowStor
                         val ny = top.toFloat() / fh
                         val nw = w.toFloat() / fw
                         val nh = h.toFloat() / fh
+                        val tpl = activeSampleTemplate
                         val snap = Snapshot(
                             id = id,
                             name = store.uniqueSnapshotName(flow),
                             file = file,
-                            threshold = AppPrefs.getDefaults(svc).snapThreshold,
+                            threshold = tpl?.threshold ?: AppPrefs.getDefaults(svc).snapThreshold,
                             roiBound = false,
-                            rx = nx, ry = ny, rw = nw, rh = nh,
-                            tx = nx, ty = ny, tw = nw, th = nh
+                            rx = tpl?.rx ?: nx, ry = tpl?.ry ?: ny,
+                            rw = tpl?.rw ?: nw, rh = tpl?.rh ?: nh,
+                            tx = nx, ty = ny, tw = nw, th = nh,
+                            rels = tpl?.rels?.mapIndexed { idx, rp ->
+                                RelPoint(id = "r${idx + 1}", name = rp.name, dx = rp.dx, dy = rp.dy)
+                            }?.toMutableList() ?: mutableListOf(),
+                            tplId = tpl?.id ?: ""
                         )
                         baseline = snapshotJson()
                         pushUndo()
                         undoDepth = undoStack.size - 1
                         flow.snapshots.add(snap)
+                        store.saveSnapshotToGlobal(snap, store.imgDir)
                         save()
                         okId = id
                     }
@@ -996,6 +1114,7 @@ class EditOverlay(private val svc: ClickFlowService, private val store: FlowStor
                 try { bmp?.recycle() } catch (_: Throwable) {}
                 capturing = false
                 tempSampleActive = false
+                activeSampleTemplate = null
                 val doneId = okId
                 val base = baseline
                 if (doneId != null && base != null && showing) {
@@ -1067,23 +1186,30 @@ class EditOverlay(private val svc: ClickFlowService, private val store: FlowStor
                         val nw = cr.width().toFloat() / fw
                         val nh = cr.height().toFloat() / fh
                         val id = store.nextSnapshotId(flow)
+                        val tpl = activeSampleTemplate
                         val snap = Snapshot(
                             id = id,
                             name = store.uniqueSnapshotName(flow),
                             file = file,
-                            threshold = AppPrefs.getDefaults(svc).snapThreshold,
+                            threshold = tpl?.threshold ?: AppPrefs.getDefaults(svc).snapThreshold,
                             roiBound = false,
-                            rx = nx, ry = ny, rw = nw, rh = nh,
+                            rx = tpl?.rx ?: nx, ry = tpl?.ry ?: ny,
+                            rw = tpl?.rw ?: nw, rh = tpl?.rh ?: nh,
                             tx = nx, ty = ny, tw = nw, th = nh,
+                            rels = tpl?.rels?.mapIndexed { idx, rp ->
+                                RelPoint(id = "r${idx + 1}", name = rp.name, dx = rp.dx, dy = rp.dy)
+                            }?.toMutableList() ?: mutableListOf(),
                             maskFile = maskFile,
                             extraFiles = extraFiles,
                             dynMode = res.dynMode,
-                            dynFrames = res.totalFrames
+                            dynFrames = res.totalFrames,
+                            tplId = tpl?.id ?: ""
                         )
                         baseline = snapshotJson()
                         pushUndo()
                         undoDepth = undoStack.size - 1
                         flow.snapshots.add(snap)
+                        store.saveSnapshotToGlobal(snap, store.imgDir)
                         save()
                         okId = id
                         val hint = if (burst.isRealtime) "" else " · 低帧率（主页「授权截图」可开 30fps）"
@@ -1109,6 +1235,7 @@ class EditOverlay(private val svc: ClickFlowService, private val store: FlowStor
                 }
                 capturing = false
                 tempSampleActive = false
+                activeSampleTemplate = null
                 val doneId = okId
                 val base = baseline
                 if (doneId != null && base != null && showing) {
@@ -1368,13 +1495,13 @@ class EditOverlay(private val svc: ClickFlowService, private val store: FlowStor
             isClickable = true
             setOnClickListener { removeLib() }
         }
-        val card = PopupCardLayout(svc, (shi * 0.76f).toInt()).apply {
+        val card = PopupCardLayout(svc, (shi * 0.80f).toInt()).apply {
             background = GradientDrawable().apply {
                 cornerRadius = px(18f).toFloat()
                 setColor(pal.cardBg)
                 setStroke(px(1.3f).coerceAtLeast(1), pal.cardStroke)
             }
-            setPadding(px(16f), px(14f), px(16f), px(12f))
+            setPadding(px(14f), px(12f), px(14f), px(10f))
             isClickable = true
             setOnClickListener { }
         }
@@ -1386,10 +1513,22 @@ class EditOverlay(private val svc: ClickFlowService, private val store: FlowStor
                 if (bold) setTypeface(typeface, android.graphics.Typeface.BOLD)
                 includeFontPadding = false
             }
+        fun pill(label: String, fg: Int, bg: Int, border: Int, onTap: () -> Unit): TextView =
+            tv(label, 11.5f, fg, true).apply {
+                gravity = Gravity.CENTER
+                setPadding(px(8f), px(6f), px(8f), px(6f))
+                background = GradientDrawable().apply {
+                    cornerRadius = px(8f).toFloat()
+                    setColor(bg)
+                    setStroke(px(1.1f).coerceAtLeast(1), border)
+                }
+                setOnClickListener { onTap() }
+            }
+
         val head = LinearLayout(svc).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, 0, 0, px(10f))
+            setPadding(0, 0, 0, px(8f))
         }
         head.addView(View(svc).apply {
             background = GradientDrawable().apply {
@@ -1397,7 +1536,8 @@ class EditOverlay(private val svc: ClickFlowService, private val store: FlowStor
                 setColor(0xFFEA580C.toInt())
             }
         }, LinearLayout.LayoutParams(px(4f), px(18f)).apply { marginEnd = px(8f) })
-        head.addView(tv("快照", 16f, pal.text, true), LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        val envHint = if (store.editingFuncId != null) "（当前 func）" else "（当前脚本）"
+        head.addView(tv("快照 $envHint", 15f, pal.text, true), LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         head.addView(tv("✕", 14f, pal.sub, true).apply {
             gravity = Gravity.CENTER
             background = GradientDrawable().apply {
@@ -1410,12 +1550,36 @@ class EditOverlay(private val svc: ClickFlowService, private val store: FlowStor
             setOnClickListener { removeLib() }
         })
         card.addView(head)
+
+        // 顶部快捷区：导入全局快照 / 快照模板 / 批量设置
+        val topTools = LinearLayout(svc).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, 0, 0, px(8f))
+        }
+        topTools.addView(pill("从全局库导入", pal.choiceFg, pal.choiceBg, pal.choiceStroke) {
+            removeLib()
+            openGlobalSnapshotLibrary()
+        }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.2f))
+        topTools.addView(pill("模板 (${store.listSnapshotTemplates().size})", pal.text, pal.btnBg, pal.cardStroke) {
+            removeLib()
+            openSnapshotTemplatesManager()
+        }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginStart = px(5f) })
+        topTools.addView(pill(if (snapshotBatchMode) "退出批量" else "批量设置",
+            if (snapshotBatchMode) Color.WHITE else pal.text,
+            if (snapshotBatchMode) 0xFFEA580C.toInt() else pal.btnBg,
+            if (snapshotBatchMode) 0xFFEA580C.toInt() else pal.cardStroke) {
+            snapshotBatchMode = !snapshotBatchMode
+            if (!snapshotBatchMode) snapshotBatchSelected.clear()
+            removeLib()
+            openSnapshotList()
+        }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginStart = px(5f) })
+        card.addView(topTools)
         card.addView(View(svc).apply { setBackgroundColor(pal.divider) },
             LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, px(1f).coerceAtLeast(1)))
 
         if (flow.snapshots.isEmpty()) {
-            card.addView(tv("暂无快照（点「采样」拍一张）", 13f, pal.muted).apply {
-                setPadding(0, px(14f), 0, px(14f))
+            card.addView(tv("当前环境暂无快照（点「采样」新拍，或点上方「从全局库导入」）", 12.5f, pal.muted).apply {
+                setPadding(0, px(16f), 0, px(16f))
             })
         } else {
             val list = LinearLayout(svc).apply {
@@ -1430,7 +1594,18 @@ class EditOverlay(private val svc: ClickFlowService, private val store: FlowStor
                 val row = LinearLayout(svc).apply {
                     orientation = LinearLayout.HORIZONTAL
                     gravity = Gravity.CENTER_VERTICAL
-                    setPadding(0, px(10f), 0, px(10f))
+                    setPadding(0, px(8f), 0, px(8f))
+                }
+                if (snapshotBatchMode) {
+                    val checked = s.id in snapshotBatchSelected
+                    row.addView(tv(if (checked) "☑" else "☐", 17f, if (checked) 0xFFEA580C.toInt() else pal.muted, true).apply {
+                        gravity = Gravity.CENTER
+                        minWidth = px(28f); minHeight = px(32f)
+                        setOnClickListener {
+                            if (checked) snapshotBatchSelected.remove(s.id) else snapshotBatchSelected.add(s.id)
+                            removeLib(); openSnapshotList()
+                        }
+                    })
                 }
                 val thumb = ImageView(svc).apply {
                     scaleType = ImageView.ScaleType.FIT_CENTER
@@ -1442,12 +1617,14 @@ class EditOverlay(private val svc: ClickFlowService, private val store: FlowStor
                     setPadding(px(2f), px(2f), px(2f), px(2f))
                     store.loadSnapshot(s.file)?.let { setImageBitmap(it) }
                 }
-                row.addView(thumb, LinearLayout.LayoutParams(px(56f), px(40f)))
+                row.addView(thumb, LinearLayout.LayoutParams(px(52f), px(38f)))
                 val infoCol = LinearLayout(svc).apply { orientation = LinearLayout.VERTICAL }
                 infoCol.addView(tv(s.name.takeIf { it.isNotBlank() } ?: s.id, 13.5f, pal.text, true).apply {
                     maxLines = 1
                     ellipsize = TextUtils.TruncateAt.END
                 })
+                val meta = "阈值${fmtNum(s.threshold * 100f)}% · ${s.rels.size}瞄准点"
+                infoCol.addView(tv(meta, 10.5f, pal.muted).apply { setPadding(0, px(2f), 0, 0) })
                 if (s.dynMode.isNotBlank()) {
                     val badge = when (s.dynMode) {
                         DynamicSnapshotAnalyzer.MODE_MASK -> "动态·掩码（${s.dynFrames}帧）"
@@ -1455,48 +1632,43 @@ class EditOverlay(private val svc: ClickFlowService, private val store: FlowStor
                         else -> ""
                     }
                     if (badge.isNotEmpty()) {
-                        infoCol.addView(tv(badge, 10.5f, 0xFFD97706.toInt(), true).apply {
-                            setPadding(0, px(2f), 0, 0)
-                        })
+                        infoCol.addView(tv(badge, 10f, 0xFFD97706.toInt(), true))
                     }
                 }
                 row.addView(infoCol, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                    marginStart = px(10f)
+                    marginStart = px(8f)
                     marginEnd = px(6f)
                 })
-                fun pill(label: String, fg: Int, bg: Int, border: Int, onTap: () -> Unit): TextView =
-                    tv(label, 11.5f, fg, true).apply {
-                        setPadding(px(9f), px(6f), px(9f), px(6f))
-                        background = GradientDrawable().apply {
-                            cornerRadius = px(8f).toFloat()
-                            setColor(bg)
-                            setStroke(px(1.2f).coerceAtLeast(1), border)
-                        }
-                        setOnClickListener { onTap() }
+                if (!snapshotBatchMode) {
+                    row.addView(pill("预览", pal.choiceFg, pal.choiceBg, pal.choiceStroke) {
+                        startPreview(s.id)
+                    })
+                    row.addView(pill("编辑", pal.text, pal.btnBg, pal.cardStroke) {
+                        removeLib()
+                        openSnapshotDetail(s.id)
+                    }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                        marginStart = px(4f)
+                    })
+                    row.addView(pill("删除", pal.dangerFg, pal.dangerBg, pal.dangerStroke) {
+                        pushUndo()
+                        flow.snapshots.removeAll { it.id == s.id }
+                        Flow.sanitizeReferences(flow)
+                        save()
+                        layer?.invalidate()
+                        removeLib()
+                        openSnapshotList()
+                    }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                        marginStart = px(4f)
+                    })
+                } else {
+                    row.setOnClickListener {
+                        if (s.id in snapshotBatchSelected) snapshotBatchSelected.remove(s.id) else snapshotBatchSelected.add(s.id)
+                        removeLib(); openSnapshotList()
                     }
-                row.addView(pill("预览", pal.choiceFg, pal.choiceBg, pal.choiceStroke) {
-                    startPreview(s.id)
-                })
-                row.addView(pill("编辑", pal.text, pal.btnBg, pal.cardStroke) {
-                    removeLib()
-                    openSnapshotDetail(s.id)
-                }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                    marginStart = px(5f)
-                })
-                row.addView(pill("删除", pal.dangerFg, pal.dangerBg, pal.dangerStroke) {
-                    pushUndo()
-                    flow.snapshots.removeAll { it.id == s.id }
-                    Flow.sanitizeReferences(flow)
-                    save()
-                    layer?.invalidate()
-                    removeLib()
-                    openSnapshotList()
-                }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                    marginStart = px(5f)
-                })
+                }
                 list.addView(row)
             }
-            val sc = BoundedScrollView(svc, (shi * 0.52f).toInt()).apply {
+            val sc = BoundedScrollView(svc, (shi * 0.44f).toInt()).apply {
                 isFillViewport = false
                 isVerticalScrollBarEnabled = true
                 addView(list)
@@ -1506,12 +1678,71 @@ class EditOverlay(private val svc: ClickFlowService, private val store: FlowStor
                 topMargin = px(2f)
             })
         }
+
+        if (snapshotBatchMode && flow.snapshots.isNotEmpty()) {
+            card.addView(View(svc).apply { setBackgroundColor(pal.divider) },
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, px(1f).coerceAtLeast(1)))
+            val batchBar = LinearLayout(svc).apply {
+                orientation = LinearLayout.HORIZONTAL
+                setPadding(0, px(8f), 0, px(4f))
+            }
+            val allSelected = snapshotBatchSelected.size == flow.snapshots.size
+            batchBar.addView(pill(if (allSelected) "全不选" else "全选", pal.text, pal.btnBg, pal.cardStroke) {
+                if (allSelected) snapshotBatchSelected.clear() else snapshotBatchSelected.addAll(flow.snapshots.map { it.id })
+                removeLib(); openSnapshotList()
+            })
+            batchBar.addView(pill("改阈值", pal.choiceFg, pal.choiceBg, pal.choiceStroke) {
+                if (snapshotBatchSelected.isEmpty()) { svc.toastX("请先勾选快照"); return@pill }
+                removeLib()
+                showInputDialog("批量设置匹配阈值", "已选 ${snapshotBatchSelected.size} 张快照", listOf(FieldSpec("阈值 (0.50~1.00)", "0.85", true, decimal = true)), 1) { vals ->
+                    val th = vals[0].trim().toFloatOrNull()
+                    if (th == null || th < 0.5f || th > 1f) { svc.toastX("阈值应在 0.50~1.00 之间"); return@showInputDialog false }
+                    pushUndo()
+                    flow.snapshots.filter { it.id in snapshotBatchSelected }.forEach { it.threshold = th }
+                    save()
+                    svc.toastX("已批量更新 ${snapshotBatchSelected.size} 张快照阈值")
+                    openSnapshotList()
+                    true
+                }
+            }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginStart = px(5f) })
+            batchBar.addView(pill("重置框", pal.text, pal.btnBg, pal.cardStroke) {
+                if (snapshotBatchSelected.isEmpty()) { svc.toastX("请先勾选快照"); return@pill }
+                pushUndo()
+                flow.snapshots.filter { it.id in snapshotBatchSelected }.forEach {
+                    it.roiBound = false; it.roiA = ""; it.roiB = ""
+                    it.rx = it.tx; it.ry = it.ty; it.rw = it.tw; it.rh = it.th
+                }
+                save()
+                svc.toastX("已将选中快照查找范围重置为采样框")
+            }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginStart = px(5f) })
+            batchBar.addView(pill("存入全局", pal.text, pal.btnBg, pal.cardStroke) {
+                if (snapshotBatchSelected.isEmpty()) { svc.toastX("请先勾选快照"); return@pill }
+                var n = 0
+                flow.snapshots.filter { it.id in snapshotBatchSelected }.forEach {
+                    store.saveSnapshotToGlobal(it, store.imgDir)
+                    n++
+                }
+                save()
+                svc.toastX("已将 $n 张快照同步到全局库")
+            }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginStart = px(5f) })
+            batchBar.addView(pill("批量删", pal.dangerFg, pal.dangerBg, pal.dangerStroke) {
+                if (snapshotBatchSelected.isEmpty()) { svc.toastX("请先勾选快照"); return@pill }
+                pushUndo()
+                flow.snapshots.removeAll { it.id in snapshotBatchSelected }
+                snapshotBatchSelected.clear()
+                Flow.sanitizeReferences(flow)
+                save(); layer?.invalidate()
+                removeLib(); openSnapshotList()
+            }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginStart = px(5f) })
+            card.addView(batchBar)
+        }
+
         card.addView(View(svc).apply { setBackgroundColor(pal.divider) },
             LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, px(1f).coerceAtLeast(1)))
         val foot = LinearLayout(svc).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.END
-            setPadding(0, px(10f), 0, 0)
+            setPadding(0, px(8f), 0, 0)
         }
         foot.addView(tv("关闭", 13f, pal.text, true).apply {
             setPadding(px(20f), px(8f), px(20f), px(8f))
@@ -1524,7 +1755,7 @@ class EditOverlay(private val svc: ClickFlowService, private val store: FlowStor
         })
         card.addView(foot)
 
-        val cardW = min((swi * 0.86f).toInt(), px(410f))
+        val cardW = min((swi * 0.88f).toInt(), px(420f))
         root.addView(card, FrameLayout.LayoutParams(cardW, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER))
         try {
             wm.addView(root, panelLp())
@@ -1532,6 +1763,237 @@ class EditOverlay(private val svc: ClickFlowService, private val store: FlowStor
         } catch (t: Throwable) {
             svc.toastX("打开快照列表失败: ${t.message}")
         }
+    }
+
+    private fun openGlobalSnapshotLibrary() {
+        closeAllPanels()
+        val pal = popupPalette()
+        val d = svc.resources.displayMetrics.density
+        fun px(v: Float) = (v * d + 0.5f).toInt()
+        val (swi, shi) = svc.displaySize()
+        val selectedIds = LinkedHashSet<String>()
+
+        fun buildAndShow() {
+            removeLib()
+            val entries = store.listGlobalSnapshots()
+            val root = FrameLayout(svc).apply {
+                setBackgroundColor(pal.scrim)
+                setPadding(px(14f), px(36f), px(14f), px(20f))
+                isClickable = true
+                setOnClickListener { removeLib() }
+            }
+            val card = PopupCardLayout(svc, (shi * 0.80f).toInt()).apply {
+                background = GradientDrawable().apply {
+                    cornerRadius = px(18f).toFloat(); setColor(pal.cardBg)
+                    setStroke(px(1.3f).coerceAtLeast(1), pal.cardStroke)
+                }
+                setPadding(px(14f), px(12f), px(14f), px(10f))
+                isClickable = true; setOnClickListener { }
+            }
+            fun tv(s: String, size: Float, color: Int, bold: Boolean = false): TextView = TextView(svc).apply {
+                text = s; textSize = size; setTextColor(color)
+                if (bold) setTypeface(typeface, android.graphics.Typeface.BOLD)
+                includeFontPadding = false
+            }
+            fun pill(label: String, fg: Int, bg: Int, border: Int, onTap: () -> Unit): TextView =
+                tv(label, 11.5f, fg, true).apply {
+                    setPadding(px(9f), px(6f), px(9f), px(6f))
+                    background = GradientDrawable().apply {
+                        cornerRadius = px(8f).toFloat(); setColor(bg)
+                        setStroke(px(1.1f).coerceAtLeast(1), border)
+                    }
+                    setOnClickListener { onTap() }
+                }
+            val head = LinearLayout(svc).apply {
+                orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; setPadding(0, 0, 0, px(8f))
+            }
+            head.addView(tv("跨脚本全局快照库（需显式导入）", 14.5f, pal.text, true),
+                LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            head.addView(pill("返回", pal.text, pal.btnBg, pal.cardStroke) {
+                removeLib(); openSnapshotList()
+            })
+            card.addView(head)
+            card.addView(View(svc).apply { setBackgroundColor(pal.divider) },
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, px(1f).coerceAtLeast(1)))
+
+            if (entries.isEmpty()) {
+                card.addView(tv("全局快照库为空（在任意脚本拍摄或同步的快照都会保存完整裁剪框与瞄准点到此库）", 12.5f, pal.muted).apply {
+                    setPadding(0, px(16f), 0, px(16f))
+                })
+            } else {
+                val list = LinearLayout(svc).apply { orientation = LinearLayout.VERTICAL; setPadding(0, px(4f), 0, px(4f)) }
+                for (e in entries) {
+                    val s = e.snap
+                    val checked = e.id in selectedIds
+                    val row = LinearLayout(svc).apply {
+                        orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; setPadding(0, px(8f), 0, px(8f))
+                    }
+                    row.addView(tv(if (checked) "☑" else "☐", 17f, if (checked) pal.choiceFg else pal.muted, true).apply {
+                        gravity = Gravity.CENTER; minWidth = px(28f); minHeight = px(32f)
+                        setOnClickListener {
+                            if (checked) selectedIds.remove(e.id) else selectedIds.add(e.id)
+                            buildAndShow()
+                        }
+                    })
+                    val thumb = ImageView(svc).apply {
+                        scaleType = ImageView.ScaleType.FIT_CENTER
+                        background = GradientDrawable().apply {
+                            cornerRadius = px(8f).toFloat(); setColor(pal.inputBg)
+                            setStroke(px(1f).coerceAtLeast(1), pal.inputStroke)
+                        }
+                        setPadding(px(2f), px(2f), px(2f), px(2f))
+                        store.loadGlobalSnapshotBitmap(s.file)?.let { setImageBitmap(it) }
+                    }
+                    row.addView(thumb, LinearLayout.LayoutParams(px(50f), px(36f)))
+                    val col = LinearLayout(svc).apply { orientation = LinearLayout.VERTICAL }
+                    val importedAlready = flow.snapshots.any { it.globalId == e.id }
+                    val title = (s.name.ifBlank { e.id }) + if (importedAlready) "（已导入）" else ""
+                    col.addView(tv(title, 13f, pal.text, true).apply { maxLines = 1; ellipsize = TextUtils.TruncateAt.END })
+                    col.addView(tv("${s.rels.size}瞄准点 · 阈值${fmtNum(s.threshold * 100f)}%", 10.5f, pal.muted))
+                    row.addView(col, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                        marginStart = px(8f); marginEnd = px(6f)
+                    })
+                    row.addView(pill("导入", pal.choiceFg, pal.choiceBg, pal.choiceStroke) {
+                        pushUndo()
+                        val imp = store.importGlobalSnapshotIntoFlow(e.id, flow, store.imgDir)
+                        if (imp != null) {
+                            save(); layer?.invalidate()
+                            svc.toastX("已导入「${imp.name}」（含裁剪框与 ${imp.rels.size} 个瞄准点）")
+                        }
+                        buildAndShow()
+                    })
+                    list.addView(row)
+                }
+                val sc = BoundedScrollView(svc, (shi * 0.45f).toInt()).apply { addView(list) }
+                card.scrollBody = sc; card.addView(sc)
+            }
+
+            if (entries.isNotEmpty()) {
+                card.addView(View(svc).apply { setBackgroundColor(pal.divider) },
+                    LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, px(1f).coerceAtLeast(1)))
+                val bar = LinearLayout(svc).apply {
+                    orientation = LinearLayout.HORIZONTAL; setPadding(0, px(8f), 0, 0)
+                }
+                bar.addView(pill("批量导入(${selectedIds.size})", Color.WHITE, 0xFF2563EB.toInt(), 0xFF1E40AF.toInt()) {
+                    if (selectedIds.isEmpty()) { svc.toastX("请先勾选要导入的全局快照"); return@pill }
+                    pushUndo()
+                    var n = 0
+                    for (gid in selectedIds) if (store.importGlobalSnapshotIntoFlow(gid, flow, store.imgDir) != null) n++
+                    save(); layer?.invalidate()
+                    svc.toastX("已导入 $n 份快照到当前环境")
+                    buildAndShow()
+                })
+                bar.addView(pill("批量改阈值", pal.text, pal.btnBg, pal.cardStroke) {
+                    if (selectedIds.isEmpty()) { svc.toastX("请先勾选全局快照"); return@pill }
+                    removeLib()
+                    showInputDialog("批量改全局快照阈值", "已选 ${selectedIds.size} 份", listOf(FieldSpec("阈值 (0.50~1.00)", "0.85", true, decimal = true)), 1) { vals ->
+                        val th = vals[0].trim().toFloatOrNull()
+                        if (th == null || th < 0.5f || th > 1f) { svc.toastX("阈值应在 0.50~1.00 之间"); return@showInputDialog false }
+                        val cnt = store.batchUpdateGlobalThresholds(selectedIds, th)
+                        svc.toastX("已更新全局库 $cnt 份快照阈值")
+                        openGlobalSnapshotLibrary()
+                        true
+                    }
+                }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginStart = px(6f) })
+                bar.addView(pill("批量删库", pal.dangerFg, pal.dangerBg, pal.dangerStroke) {
+                    if (selectedIds.isEmpty()) { svc.toastX("请先勾选全局快照"); return@pill }
+                    var n = 0
+                    for (gid in selectedIds.toList()) if (store.deleteGlobalSnapshot(gid)) n++
+                    selectedIds.clear()
+                    svc.toastX("已从全局库删除 $n 份快照")
+                    buildAndShow()
+                }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginStart = px(6f) })
+                card.addView(bar)
+            }
+            val cardW = min((swi * 0.88f).toInt(), px(420f))
+            root.addView(card, FrameLayout.LayoutParams(cardW, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER))
+            try {
+                wm.addView(root, panelLp())
+                libPanel = root
+            } catch (_: Throwable) {}
+        }
+        buildAndShow()
+    }
+
+    private fun openSnapshotTemplatesManager() {
+        closeAllPanels()
+        val pal = popupPalette()
+        val d = svc.resources.displayMetrics.density
+        fun px(v: Float) = (v * d + 0.5f).toInt()
+        val (swi, shi) = svc.displaySize()
+
+        fun buildAndShow() {
+            removeLib()
+            val tpls = store.listSnapshotTemplates()
+            val root = FrameLayout(svc).apply {
+                setBackgroundColor(pal.scrim); setPadding(px(14f), px(36f), px(14f), px(20f))
+                isClickable = true; setOnClickListener { removeLib() }
+            }
+            val card = PopupCardLayout(svc, (shi * 0.78f).toInt()).apply {
+                background = GradientDrawable().apply {
+                    cornerRadius = px(18f).toFloat(); setColor(pal.cardBg)
+                    setStroke(px(1.3f).coerceAtLeast(1), pal.cardStroke)
+                }
+                setPadding(px(14f), px(12f), px(14f), px(10f))
+                isClickable = true; setOnClickListener { }
+            }
+            fun tv(s: String, size: Float, color: Int, bold: Boolean = false): TextView = TextView(svc).apply {
+                text = s; textSize = size; setTextColor(color)
+                if (bold) setTypeface(typeface, android.graphics.Typeface.BOLD)
+                includeFontPadding = false
+            }
+            fun pill(label: String, fg: Int, bg: Int, border: Int, onTap: () -> Unit): TextView =
+                tv(label, 11.5f, fg, true).apply {
+                    setPadding(px(9f), px(6f), px(9f), px(6f))
+                    background = GradientDrawable().apply {
+                        cornerRadius = px(8f).toFloat(); setColor(bg)
+                        setStroke(px(1.1f).coerceAtLeast(1), border)
+                    }
+                    setOnClickListener { onTap() }
+                }
+            val head = LinearLayout(svc).apply {
+                orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; setPadding(0, 0, 0, px(8f))
+            }
+            head.addView(tv("快照模板管理", 15f, pal.text, true), LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            head.addView(pill("返回", pal.text, pal.btnBg, pal.cardStroke) { removeLib(); openSnapshotList() })
+            card.addView(head)
+            card.addView(View(svc).apply { setBackgroundColor(pal.divider) },
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, px(1f).coerceAtLeast(1)))
+            if (tpls.isEmpty()) {
+                card.addView(tv("暂无快照模板（在任意「快照编辑」详情中点「存为模板」即可生成固定取景框+查找区间+瞄准点模板）", 12.5f, pal.muted).apply {
+                    setPadding(0, px(16f), 0, px(16f))
+                })
+            } else {
+                val list = LinearLayout(svc).apply { orientation = LinearLayout.VERTICAL; setPadding(0, px(4f), 0, px(4f)) }
+                for (tpl in tpls) {
+                    val row = LinearLayout(svc).apply {
+                        orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; setPadding(0, px(8f), 0, px(8f))
+                    }
+                    val col = LinearLayout(svc).apply { orientation = LinearLayout.VERTICAL }
+                    col.addView(tv(tpl.name, 13.5f, pal.text, true))
+                    col.addView(tv("${tpl.rels.size}瞄准点 · 阈值${fmtNum(tpl.threshold * 100f)}%", 11f, pal.muted))
+                    row.addView(col, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                    row.addView(pill("去采样", Color.WHITE, 0xFF7C3AED.toInt(), 0xFF5B21B6.toInt()) {
+                        removeLib()
+                        startSampling(tpl)
+                    })
+                    row.addView(pill("删除", pal.dangerFg, pal.dangerBg, pal.dangerStroke) {
+                        store.deleteSnapshotTemplate(tpl.id)
+                        buildAndShow()
+                    }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginStart = px(5f) })
+                    list.addView(row)
+                }
+                val sc = BoundedScrollView(svc, (shi * 0.45f).toInt()).apply { addView(list) }
+                card.scrollBody = sc; card.addView(sc)
+            }
+            val cardW = min((swi * 0.88f).toInt(), px(420f))
+            root.addView(card, FrameLayout.LayoutParams(cardW, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER))
+            try {
+                wm.addView(root, panelLp())
+                libPanel = root
+            } catch (_: Throwable) {}
+        }
+        buildAndShow()
     }
 
     private fun openRecordedPathList() {
@@ -1988,6 +2450,42 @@ class EditOverlay(private val svc: ClickFlowService, private val store: FlowStor
         }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
             topMargin = px(6f)
         })
+
+        // 存为模板 / 更新到全局快照库
+        val tplGlobalRow = LinearLayout(svc).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, px(10f), 0, 0)
+        }
+        tplGlobalRow.addView(tv("存为快照模板", 12f, 0xFF7C3AED.toInt(), true).apply {
+            gravity = Gravity.CENTER
+            setPadding(0, px(8f), 0, px(8f))
+            background = GradientDrawable().apply {
+                cornerRadius = px(9f).toFloat()
+                setColor(if (AppPrefs.isDark(svc)) 0xFF2E1065.toInt() else 0xFFF3E8FF.toInt())
+                setStroke(px(1.1f).coerceAtLeast(1), 0xFF8B5CF6.toInt())
+            }
+            setOnClickListener {
+                val snapNow = flow.snapshots.firstOrNull { it.id == snapId } ?: orig
+                val tpl = store.createTemplateFromSnapshot(nameEt.text.toString().ifBlank { snapNow.name }, snapNow)
+                svc.toastX("已存为快照模板「${tpl.name}」")
+            }
+        }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        tplGlobalRow.addView(tv("同步到全局库", 12f, pal.choiceFg, true).apply {
+            gravity = Gravity.CENTER
+            setPadding(0, px(8f), 0, px(8f))
+            background = GradientDrawable().apply {
+                cornerRadius = px(9f).toFloat()
+                setColor(pal.choiceBg)
+                setStroke(px(1.1f).coerceAtLeast(1), pal.choiceStroke)
+            }
+            setOnClickListener {
+                val snapNow = flow.snapshots.firstOrNull { it.id == snapId } ?: orig
+                store.saveSnapshotToGlobal(snapNow, store.imgDir)
+                save()
+                svc.toastX("已更新到跨脚本全局快照库")
+            }
+        }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginStart = px(6f) })
+        body.addView(tplGlobalRow)
 
         fun syncEnabled() {
             val bound = swRoi.isChecked
@@ -2448,14 +2946,14 @@ class MarkerArt(private val dp: Float) {
 
     private val snapLightHalo = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
-        color = 0x660B1118
-        strokeWidth = 2.0f * dp
+        color = 0x260B1118
+        strokeWidth = 1.15f * dp
         pathEffect = DashPathEffect(floatArrayOf(5f * dp, 4f * dp), 0f)
     }
     private val snapLightStroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
-        color = 0xB8FFFFFF.toInt()
-        strokeWidth = 1.1f * dp
+        color = 0x72FFFFFF
+        strokeWidth = 0.65f * dp
         pathEffect = DashPathEffect(floatArrayOf(5f * dp, 4f * dp), 0f)
     }
     private val snapRichFill = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -2478,15 +2976,15 @@ class MarkerArt(private val dp: Float) {
     private val edgePath = Path()
     private val dragEdgeHalo = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
-        color = 0x55064E3B
-        strokeWidth = 3.2f * dp
+        color = 0x28064E3B
+        strokeWidth = 1.4f * dp
         strokeCap = Paint.Cap.ROUND
         strokeJoin = Paint.Join.ROUND
     }
     private val dragEdgeStroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
-        color = 0xAA10B981.toInt()
-        strokeWidth = 1.5f * dp
+        color = 0x6B10B981
+        strokeWidth = 0.75f * dp
         strokeCap = Paint.Cap.ROUND
         strokeJoin = Paint.Join.ROUND
         pathEffect = DashPathEffect(floatArrayOf(5f * dp, 4f * dp), 0f)
@@ -2502,15 +3000,15 @@ class MarkerArt(private val dp: Float) {
     }
     private val curveLightHalo = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
-        color = 0x55064E3B
-        strokeWidth = 3.4f * dp
+        color = 0x28064E3B
+        strokeWidth = 1.5f * dp
         strokeCap = Paint.Cap.ROUND
         strokeJoin = Paint.Join.ROUND
     }
     private val curveLightStroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
-        color = 0xAA10B981.toInt()
-        strokeWidth = 1.8f * dp
+        color = 0x6E10B981
+        strokeWidth = 0.8f * dp
         strokeCap = Paint.Cap.ROUND
         strokeJoin = Paint.Join.ROUND
     }
@@ -2537,12 +3035,9 @@ class MarkerArt(private val dp: Float) {
         strokeCap = Paint.Cap.ROUND
     }
 
-    /** 半径：轻量总览紧凑（7.8dp），豪华编辑态饱满清晰（12dp / 13dp） */
-    private fun markerRadius(sel: Boolean, rich: Boolean): Float = when {
-        !rich && !sel -> 7.8f * dp
-        sel -> 13.0f * dp
-        else -> 12.0f * dp
-    }
+    /** 保持一致的标准标记尺寸（轻量总览通过超细边框与高透明度退让，而非缩成小点） */
+    private fun markerRadius(sel: Boolean, @Suppress("UNUSED_PARAMETER") rich: Boolean): Float =
+        if (sel) 13.0f * dp else 12.0f * dp
 
     /** 把「点1」→「1」或 1~2 字短名提取出来直接画进圆圈中间；长名称返回 null 走外部标签 */
     fun compactCenterLabel(name: String): String? {
@@ -2584,10 +3079,10 @@ class MarkerArt(private val dp: Float) {
         rich: Boolean
     ) {
         halo.color = darkColor
-        halo.strokeWidth = (if (rich) 4.8f else 2.6f) * dp
+        halo.strokeWidth = (if (rich) 4.8f else 1.4f) * dp
         c.drawCircle(cx, cy, r, halo)
         stroke.color = lightColor
-        stroke.strokeWidth = (if (rich) 2.3f else 1.45f) * dp
+        stroke.strokeWidth = (if (rich) 2.3f else 0.75f) * dp
         c.drawCircle(cx, cy, r, stroke)
     }
 
@@ -2598,11 +3093,13 @@ class MarkerArt(private val dp: Float) {
         cy: Float,
         sizeSp: Float,
         borderColor: Int = 0x80FFFFFF.toInt(),
-        bgColor: Int = 0xE60F172A.toInt()
+        bgColor: Int = 0xE60F172A.toInt(),
+        borderWidthDp: Float = 1f,
+        textColor: Int = Color.WHITE
     ) {
         val sz = sizeSp * dp
         textFill.textSize = sz
-        textFill.color = Color.WHITE
+        textFill.color = textColor
         val fm = textFill.fontMetrics
         val tw = textFill.measureText(s)
         val padH = if (sizeSp < 9.5f) 5.5f * dp else 7f * dp
@@ -2612,13 +3109,13 @@ class MarkerArt(private val dp: Float) {
         pillBg.color = bgColor
         c.drawRoundRect(pillRect, halfH, halfH, pillBg)
         pillBorder.color = borderColor
-        pillBorder.strokeWidth = 1f * dp
+        pillBorder.strokeWidth = borderWidthDp * dp
         c.drawRoundRect(pillRect, halfH, halfH, pillBorder)
         val by = cy - (fm.ascent + fm.descent) / 2f
         c.drawText(s, cx, by, textFill)
     }
 
-    /** 普通「+点」标记：rich=false 轻量清爽蓝环；rich=true 豪华外光晕加厚对比环 */
+    /** 普通「+点」标记：rich=false 标准尺寸但超细低透明度蓝环；rich=true 豪华外光晕加厚对比环 */
     private fun drawOrdinaryPoint(
         c: Canvas,
         cx: Float,
@@ -2637,26 +3134,22 @@ class MarkerArt(private val dp: Float) {
             stroke.strokeWidth = 3.2f * dp
             c.drawCircle(cx, cy, r + 2.8f * dp, stroke)
         }
-        val darkCol = if (rich) COL_POINT_DARK else 0x881E3A8A.toInt()
-        val lightCol = if (rich) COL_POINT_LIGHT else 0xCC60A5FA.toInt()
+        val darkCol = if (rich) COL_POINT_DARK else 0x3D1E3A8A
+        val lightCol = if (rich) COL_POINT_LIGHT else 0x7A60A5FA
         drawContrastRing(c, cx, cy, r, darkCol, lightCol, rich)
         if (centerText != null) {
-            val sz = if (rich) {
-                if (centerText.length == 1) 11f else 9f
-            } else {
-                if (centerText.length == 1) 8.4f else 7.2f
-            }
+            val sz = if (centerText.length == 1) 11f else 9f
             drawOutlinedCenterText(
                 c, centerText, cx, cy, sz,
-                if (rich) 3.0f else 2.0f,
-                if (rich) COL_POINT_TEXT else 0xDCE0F2FE.toInt(),
+                if (rich) 3.0f else 1.25f,
+                if (rich) COL_POINT_TEXT else 0xA8E0F2FE.toInt(),
                 darkCol
             )
         } else {
             fill.color = darkCol
-            c.drawCircle(cx, cy, (if (rich) 3.1f else 2.2f) * dp, fill)
+            c.drawCircle(cx, cy, 3.0f * dp, fill)
             fill.color = lightCol
-            c.drawCircle(cx, cy, (if (rich) 1.9f else 1.3f) * dp, fill)
+            c.drawCircle(cx, cy, 1.8f * dp, fill)
         }
     }
 
@@ -2668,26 +3161,28 @@ class MarkerArt(private val dp: Float) {
         val r = markerRadius(sel, rich)
         drawOrdinaryPoint(c, cx, cy, r, centerTxt, sel, rich)
         if (centerTxt == null) {
-            val ly = (cy + r + (if (rich) 14f else 10.5f) * dp).coerceAtMost(h - 10f * dp)
+            val ly = (cy + r + 14f * dp).coerceAtMost(h - 10f * dp)
             drawLabel(
                 c, nm, cx, ly,
-                if (rich) 10.5f else 8.5f,
-                if (rich) 0xDD60A5FA.toInt() else 0x7760A5FA,
-                if (rich) 0xE60F172A.toInt() else 0x9E0F172A.toInt()
+                10.2f,
+                if (rich) 0xDD60A5FA.toInt() else 0x4860A5FA,
+                if (rich) 0xE60F172A.toInt() else 0x520F172A,
+                if (rich) 1.0f else 0.6f,
+                if (rich) Color.WHITE else 0xB8FFFFFF.toInt()
             )
         }
     }
 
     fun drawLinkLine(c: Canvas, x1: Float, y1: Float, x2: Float, y2: Float, rich: Boolean) {
-        linkHalo.color = if (rich) 0xCC0B1118.toInt() else 0x550B1118
-        linkHalo.strokeWidth = (if (rich) 3.0f else 2.0f) * dp
+        linkHalo.color = if (rich) 0xCC0B1118.toInt() else 0x260B1118
+        linkHalo.strokeWidth = (if (rich) 3.0f else 1.15f) * dp
         c.drawLine(x1, y1, x2, y2, linkHalo)
-        linkStroke.color = if (rich) 0xFFFACC15.toInt() else 0x99FACC15.toInt()
-        linkStroke.strokeWidth = (if (rich) 1.5f else 1.05f) * dp
+        linkStroke.color = if (rich) 0xFFFACC15.toInt() else 0x6EFACC15
+        linkStroke.strokeWidth = (if (rich) 1.5f else 0.65f) * dp
         c.drawLine(x1, y1, x2, y2, linkStroke)
     }
 
-    /** 快照相对瞄准点：rich=false 轻量；rich=true 豪华准星 */
+    /** 快照相对瞄准点：rich=false 标准尺寸超细高透准星；rich=true 豪华准星 */
     fun drawAnchorMarker(
         c: Canvas,
         cx: Float,
@@ -2700,12 +3195,12 @@ class MarkerArt(private val dp: Float) {
         val centerTxt = compactCenterLabel(name)
         val r = markerRadius(sel, rich)
         val tickInset = when {
-            centerTxt == null -> if (rich) 4.8f else 3.0f
-            centerTxt.length >= 2 -> if (rich) 1.4f else 1.0f
-            else -> if (rich) 3.4f else 2.2f
+            centerTxt == null -> 4.8f
+            centerTxt.length >= 2 -> 1.4f
+            else -> 3.4f
         }
         val tickIn = r - tickInset * dp
-        val tickOut = r + (if (rich) 1.6f else 1.0f) * dp
+        val tickOut = r + 1.6f * dp
 
         if (sel) {
             stroke.color = COL_SELECT
@@ -2716,51 +3211,49 @@ class MarkerArt(private val dp: Float) {
             stroke.strokeWidth = 3.2f * dp
             c.drawCircle(cx, cy, r + 2.8f * dp, stroke)
         }
-        val darkCol = if (rich) COL_ANCHOR_DARK else 0x887C2D12.toInt()
-        val lightCol = if (rich) COL_ANCHOR_LIGHT else 0xCCFB923C.toInt()
+        val darkCol = if (rich) COL_ANCHOR_DARK else 0x3D7C2D12
+        val lightCol = if (rich) COL_ANCHOR_LIGHT else 0x7AFB923C
         drawContrastRing(c, cx, cy, r, darkCol, lightCol, rich)
 
         halo.color = darkCol
-        halo.strokeWidth = (if (rich) 3.2f else 2.1f) * dp
+        halo.strokeWidth = (if (rich) 3.2f else 1.35f) * dp
         c.drawLine(cx - tickOut, cy, cx - tickIn, cy, halo)
         c.drawLine(cx + tickIn, cy, cx + tickOut, cy, halo)
         c.drawLine(cx, cy - tickOut, cx, cy - tickIn, halo)
         c.drawLine(cx, cy + tickIn, cx, cy + tickOut, halo)
         stroke.color = lightCol
-        stroke.strokeWidth = (if (rich) 1.4f else 1.0f) * dp
+        stroke.strokeWidth = (if (rich) 1.4f else 0.7f) * dp
         c.drawLine(cx - tickOut, cy, cx - tickIn, cy, stroke)
         c.drawLine(cx + tickIn, cy, cx + tickOut, cy, stroke)
         c.drawLine(cx, cy - tickOut, cx, cy - tickIn, stroke)
         c.drawLine(cx, cy + tickIn, cx, cy + tickOut, stroke)
 
         if (centerTxt != null) {
-            val sz = if (rich) {
-                if (centerTxt.length == 1) 10.5f else 8.8f
-            } else {
-                if (centerTxt.length == 1) 8.2f else 7.0f
-            }
+            val sz = if (centerTxt.length == 1) 10.5f else 8.8f
             drawOutlinedCenterText(
                 c, centerTxt, cx, cy, sz,
-                if (rich) 3.0f else 2.0f,
-                if (rich) COL_ANCHOR_TEXT else 0xDCFFEDD5.toInt(),
+                if (rich) 3.0f else 1.25f,
+                if (rich) COL_ANCHOR_TEXT else 0xA8FFEDD5.toInt(),
                 darkCol
             )
         } else {
             fill.color = darkCol
-            c.drawCircle(cx, cy, (if (rich) 3.2f else 2.2f) * dp, fill)
+            c.drawCircle(cx, cy, 3.0f * dp, fill)
             fill.color = lightCol
-            c.drawCircle(cx, cy, (if (rich) 2.0f else 1.3f) * dp, fill)
-            val ly = (cy + r + (if (rich) 14f else 10.5f) * dp).coerceAtMost(h - 10f * dp)
+            c.drawCircle(cx, cy, 1.8f * dp, fill)
+            val ly = (cy + r + 14f * dp).coerceAtMost(h - 10f * dp)
             drawLabel(
                 c, name, cx, ly,
-                if (rich) 10.5f else 8.5f,
-                if (rich) 0xCCFB923C.toInt() else 0x77FB923C,
-                if (rich) 0xE60F172A.toInt() else 0x9E0F172A.toInt()
+                10.2f,
+                if (rich) 0xCCFB923C.toInt() else 0x48FB923C,
+                if (rich) 0xE60F172A.toInt() else 0x520F172A,
+                if (rich) 1.0f else 0.6f,
+                if (rich) Color.WHITE else 0xB8FFFFFF.toInt()
             )
         }
     }
 
-    /** 绘制快照非预览态边框：rich=false 轻量虚线+小字；rich=true 豪华半透明填充+橙色四角折角 */
+    /** 绘制快照非预览态边框：rich=false 超细虚线高透标签；rich=true 豪华半透明填充+橙色四角折角 */
     fun drawSnapshotFrame(c: Canvas, s: Snapshot, w: Float, h: Float, rich: Boolean) {
         val l = s.tx * w
         val t = s.ty * h
@@ -2785,13 +3278,13 @@ class MarkerArt(private val dp: Float) {
         } else {
             c.drawRect(l, t, r, b, snapLightHalo)
             c.drawRect(l, t, r, b, snapLightStroke)
-            val arm = 4.2f * dp
-            halo.color = 0x770B1118
-            halo.strokeWidth = 2.2f * dp
+            val arm = 5.5f * dp
+            halo.color = 0x260B1118
+            halo.strokeWidth = 1.15f * dp
             c.drawLine(cx - arm, cy, cx + arm, cy, halo)
             c.drawLine(cx, cy - arm, cx, cy + arm, halo)
-            stroke.color = 0xBBFFFFFF.toInt()
-            stroke.strokeWidth = 1.15f * dp
+            stroke.color = 0x72FFFFFF
+            stroke.strokeWidth = 0.65f * dp
             c.drawLine(cx - arm, cy, cx + arm, cy, stroke)
             c.drawLine(cx, cy - arm, cx, cy + arm, stroke)
         }
@@ -2799,10 +3292,12 @@ class MarkerArt(private val dp: Float) {
         drawLabel(
             c, nm,
             cx.coerceIn(40f * dp, (w - 40f * dp).coerceAtLeast(40f * dp)),
-            (t - (if (rich) 12f else 9f) * dp).coerceAtLeast(14f * dp),
-            if (rich) 10.0f else 8.2f,
-            if (rich) 0xEEFB923C.toInt() else 0x66FFFFFF,
-            if (rich) 0xE60F172A.toInt() else 0x990F172A.toInt()
+            (t - 12f * dp).coerceAtLeast(14f * dp),
+            10.0f,
+            if (rich) 0xEEFB923C.toInt() else 0x45FFFFFF,
+            if (rich) 0xE60F172A.toInt() else 0x520F172A,
+            if (rich) 1.0f else 0.6f,
+            if (rich) Color.WHITE else 0xB8FFFFFF.toInt()
         )
     }
 
@@ -2812,8 +3307,10 @@ class MarkerArt(private val dp: Float) {
         edgePath.rewind()
         edgePath.moveTo(ptsPx[0].first, ptsPx[0].second)
         for (i in 1 until ptsPx.size) edgePath.lineTo(ptsPx[i].first, ptsPx[i].second)
-        dragEdgeHalo.strokeWidth = (if (rich) 4.6f else 3.0f) * dp
-        dragEdgeStroke.strokeWidth = (if (rich) 2.2f else 1.45f) * dp
+        dragEdgeHalo.color = if (rich) 0x99064E3B.toInt() else 0x28064E3B
+        dragEdgeHalo.strokeWidth = (if (rich) 4.6f else 1.4f) * dp
+        dragEdgeStroke.color = if (rich) 0xEE10B981.toInt() else 0x6B10B981
+        dragEdgeStroke.strokeWidth = (if (rich) 2.2f else 0.75f) * dp
         c.drawPath(edgePath, dragEdgeHalo)
         c.drawPath(edgePath, dragEdgeStroke)
         val prev = ptsPx[ptsPx.size - 2]
@@ -2823,7 +3320,7 @@ class MarkerArt(private val dp: Float) {
         val len = Math.hypot(dx.toDouble(), dy.toDouble()).toFloat()
         if (len > 4f * dp) {
             val ang = kotlin.math.atan2(dy.toDouble(), dx.toDouble())
-            val headLen = (if (rich) 8.5f else 6.0f) * dp
+            val headLen = 8.0f * dp
             val spread = 0.48
             val p1x = end.first - (headLen * kotlin.math.cos(ang - spread)).toFloat()
             val p1y = end.second - (headLen * kotlin.math.sin(ang - spread)).toFloat()
@@ -2834,13 +3331,13 @@ class MarkerArt(private val dp: Float) {
             edgePath.lineTo(end.first, end.second)
             edgePath.lineTo(p2x, p2y)
             c.drawPath(edgePath, dragEdgeHalo)
-            stroke.color = if (rich) 0xEE34D399.toInt() else 0xBB34D399.toInt()
-            stroke.strokeWidth = (if (rich) 2.2f else 1.5f) * dp
+            stroke.color = if (rich) 0xEE34D399.toInt() else 0x7534D399
+            stroke.strokeWidth = (if (rich) 2.2f else 0.75f) * dp
             c.drawPath(edgePath, stroke)
         }
     }
 
-    /** 绘制录制轨迹曲线：rich=false 轻量总览细绿线；rich=true 豪华可操作粗线与起终点手柄 */
+    /** 绘制录制轨迹曲线：rich=false 超细高透绿线与正常大小高透起终点；rich=true 豪华可操作粗线与手柄 */
     fun drawCurvePath(
         c: Canvas,
         rp: RecordedPath,
@@ -2876,24 +3373,26 @@ class MarkerArt(private val dp: Float) {
             c.drawCircle(sx, sy, 9.5f * dp, stroke)
             c.drawCircle(ex, ey, 12.2f * dp, stroke)
         }
-        fill.color = if (rich) 0xDD0B1118.toInt() else 0x770B1118
-        c.drawCircle(sx, sy, (if (rich) 7.2f else 4.2f) * dp, fill)
-        fill.color = if (rich) 0xFF34D399.toInt() else 0xBB34D399.toInt()
-        c.drawCircle(sx, sy, (if (rich) 5.2f else 2.8f) * dp, fill)
+        fill.color = if (rich) 0xDD0B1118.toInt() else 0x360B1118
+        c.drawCircle(sx, sy, 6.8f * dp, fill)
+        fill.color = if (rich) 0xFF34D399.toInt() else 0x6E34D399
+        c.drawCircle(sx, sy, 5.2f * dp, fill)
 
-        fill.color = if (rich) 0xDD0B1118.toInt() else 0x770B1118
-        c.drawCircle(ex, ey, (if (rich) 10.0f else 5.4f) * dp, fill)
-        fill.color = if (rich) 0xFF059669.toInt() else 0xBB059669.toInt()
-        c.drawCircle(ex, ey, (if (rich) 7.5f else 3.8f) * dp, fill)
+        fill.color = if (rich) 0xDD0B1118.toInt() else 0x360B1118
+        c.drawCircle(ex, ey, 9.5f * dp, fill)
+        fill.color = if (rich) 0xFF059669.toInt() else 0x6E059669
+        c.drawCircle(ex, ey, 7.2f * dp, fill)
 
         val label = if (rp.id.isBlank()) "待保存 · ${rp.totalDurationMs()}ms" else "${rp.name} · ${rp.totalDurationMs()}ms"
         drawLabel(
             c, label,
             sx.coerceIn(56f * dp, (w - 56f * dp).coerceAtLeast(56f * dp)),
-            (sy - (if (rich) 18f else 13f) * dp).coerceAtLeast(22f * dp),
-            if (rich) 10.5f else 8.4f,
-            if (sel) COL_SELECT else if (rich) 0xEE10B981.toInt() else 0x7710B981,
-            if (rich) 0xE60F172A.toInt() else 0x9E0F172A.toInt()
+            (sy - 18f * dp).coerceAtLeast(22f * dp),
+            10.2f,
+            if (sel) COL_SELECT else if (rich) 0xEE10B981.toInt() else 0x4810B981,
+            if (rich) 0xE60F172A.toInt() else 0x520F172A,
+            if (rich) 1.0f else 0.6f,
+            if (rich) Color.WHITE else 0xB8FFFFFF.toInt()
         )
     }
 
@@ -3261,33 +3760,33 @@ class LayoutPreviewView(
         for (p in src.points) {
             if (p.id !in u.absPointIds) continue
             val cx = p.x * w; val cy = p.y * h
-            addRect(out, cx - 12f * dp, cy - 12f * dp, cx + 12f * dp, cy + 12f * dp)
+            addRect(out, cx - 14f * dp, cy - 14f * dp, cx + 14f * dp, cy + 14f * dp)
             val nm = p.name.takeIf { it.isNotBlank() } ?: p.id
             if (art.compactCenterLabel(nm) == null) {
-                val half = (nm.length.coerceAtLeast(1) * 5.2f + 5f) * dp
-                addRect(out, cx - half, cy + 7f * dp, cx + half, cy + 25f * dp)
+                val half = (nm.length.coerceAtLeast(1) * 6.0f + 7f) * dp
+                addRect(out, cx - half, cy + 12f * dp, cx + half, cy + 38f * dp)
             }
         }
         for (edge in u.dragEdges) {
             val pts = edge.ptRefs.mapNotNull { resolveRefPx(src, it, w, h) }
             for (i in 0 until pts.size - 1) {
-                addLineSampleRects(out, pts[i].first, pts[i].second, pts[i + 1].first, pts[i + 1].second, 3f * dp)
+                addLineSampleRects(out, pts[i].first, pts[i].second, pts[i + 1].first, pts[i + 1].second, 2.5f * dp)
             }
         }
         for (rp in src.recordedPaths) {
             if (rp.id !in u.recPathIds || rp.samples.size < 2) continue
             for (i in 0 until rp.samples.size - 1) {
                 val a = rp.samples[i]; val b = rp.samples[i + 1]
-                addLineSampleRects(out, a.x * w, a.y * h, b.x * w, b.y * h, 4f * dp)
+                addLineSampleRects(out, a.x * w, a.y * h, b.x * w, b.y * h, 3f * dp)
             }
             val s0 = rp.samples[0]
-            addRect(out, s0.x * w - 45f * dp, (s0.y * h - 22f * dp).coerceAtLeast(4f * dp), s0.x * w + 45f * dp, s0.y * h)
+            addRect(out, s0.x * w - 54f * dp, (s0.y * h - 28f * dp).coerceAtLeast(4f * dp), s0.x * w + 54f * dp, s0.y * h)
         }
         for (s in src.snapshots) {
             if (s.id !in u.snapIds) continue
             val l = s.tx * w; val t = s.ty * h
             val r = l + s.tw * w; val b = t + s.th * h
-            val th = 3.5f * dp
+            val th = 2.5f * dp
             addRect(out, l - 2f * dp, t - 2f * dp, r + 2f * dp, t + th)
             addRect(out, l - 2f * dp, b - th, r + 2f * dp, b + 2f * dp)
             addRect(out, l - 2f * dp, t - 2f * dp, l + th, b + 2f * dp)
@@ -3295,18 +3794,18 @@ class LayoutPreviewView(
             val cx = (l + r) / 2f; val cy = (t + b) / 2f
             addRect(out, cx - 7f * dp, cy - 7f * dp, cx + 7f * dp, cy + 7f * dp)
             val nm = s.name.takeIf { it.isNotBlank() } ?: s.id
-            val sHalf = (nm.length.coerceAtLeast(1) * 5.2f + 6f) * dp
-            addRect(out, cx - sHalf, (t - 18f * dp).coerceAtLeast(2f * dp), cx + sHalf, t)
+            val sHalf = (nm.length.coerceAtLeast(1) * 6.0f + 8f) * dp
+            addRect(out, cx - sHalf, (t - 24f * dp).coerceAtLeast(2f * dp), cx + sHalf, t)
             for (rp in s.rels) {
                 if ((s.id to rp.id) !in u.relKeys) continue
                 val x = cx + rp.dx; val y = cy + rp.dy
-                addRect(out, x - 13f * dp, y - 13f * dp, x + 13f * dp, y + 13f * dp)
+                addRect(out, x - 15f * dp, y - 15f * dp, x + 15f * dp, y + 15f * dp)
                 val rnm = rp.name.takeIf { it.isNotBlank() } ?: rp.id
                 if (art.compactCenterLabel(rnm) == null) {
-                    val half = (rnm.length.coerceAtLeast(1) * 5.2f + 5f) * dp
-                    addRect(out, x - half, y + 7f * dp, x + half, y + 25f * dp)
+                    val half = (rnm.length.coerceAtLeast(1) * 6.0f + 7f) * dp
+                    addRect(out, x - half, y + 12f * dp, x + half, y + 38f * dp)
                 }
-                addLineSampleRects(out, x, y, cx, cy, 2.5f * dp)
+                addLineSampleRects(out, x, y, cx, cy, 2f * dp)
             }
         }
     }
@@ -3609,8 +4108,23 @@ class EditLayerView(
             art.drawCurvePath(canvas, rp, w, h, sel = false, rich = true)
         }
 
-        // 8. 正在采样中的橙色取景框
+        // 8. 正在采样中的橙色取景框（若选中模板则同时绘出模板比对区间与半透明预设瞄准点）
         if (overlay.tempSampleActive) {
+            val tpl = overlay.activeSampleTemplate
+            if (tpl != null) {
+                val rl = tpl.rx * w; val rt = tpl.ry * h
+                val rr2 = rl + tpl.rw * w; val rb = rt + tpl.rh * h
+                canvas.drawRect(rl, rt, rr2, rb, roiHalo)
+                canvas.drawRect(rl, rt, rr2, rb, roiPaint)
+                art.drawCornerBrackets(canvas, rl, rt, rr2, rb, 14f * dp, 0xFF60A5FA.toInt())
+                art.drawLabel(
+                    canvas, "模板查找区 · ${tpl.name}",
+                    ((rl + rr2) / 2f).coerceIn(56f * dp, (w - 56f * dp).coerceAtLeast(56f * dp)),
+                    (rt - 14f * dp).coerceAtLeast(16f * dp),
+                    10.0f,
+                    0xCC60A5FA.toInt()
+                )
+            }
             val r = overlay.sampleRect
             val l = r.left * w; val t = r.top * h; val rr = r.right * w; val b = r.bottom * h
             canvas.drawRect(l, t, rr, b, frameFill)
@@ -3618,12 +4132,22 @@ class EditLayerView(
             canvas.drawRect(l, t, rr, b, framePaint)
             art.drawCornerBrackets(canvas, l, t, rr, b, 18f * dp, 0xFFFB923C.toInt())
             art.drawLabel(
-                canvas, "采样",
-                (l + 28f * dp).coerceAtMost(w - 28f * dp),
+                canvas, if (tpl != null) "模板采样" else "采样",
+                (l + 32f * dp).coerceAtMost(w - 32f * dp),
                 (t + 16f * dp).coerceAtMost(b - 12f * dp),
                 10.5f,
                 0xCCFB923C.toInt()
             )
+            if (tpl != null && tpl.rels.isNotEmpty()) {
+                val cx = (l + rr) / 2f
+                val cy = (t + b) / 2f
+                for (rp in tpl.rels) {
+                    val ax = cx + rp.dx
+                    val ay = cy + rp.dy
+                    art.drawLinkLine(canvas, ax, ay, cx, cy, rich = false)
+                    art.drawAnchorMarker(canvas, ax, ay, rp.name.ifBlank { rp.id }, sel = false, h = h, rich = false)
+                }
+            }
         }
 
         // 9. 录轨按住拖动过程中的实时轨迹

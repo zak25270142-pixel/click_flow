@@ -28,11 +28,69 @@ import kotlin.random.Random
  *  - func：调用全局子流程（从 FuncStore 加载其独立的坐标点、快照图库和积木流程），带递归/深度保护
  *  - 任何点击/拖动/轨迹/延时后清空快照匹配缓存（屏幕可能已变）；条件求值每次重新捕获
  */
+/**
+ * 长按启动的临时运行配置（不改动脚本积木内部参数）：
+ *  - maxRounds: 0=不限；>0=限定主循环或整套流程最多运行轮数
+ *  - maxTimeMs: 0=不限；>0=最长运行时长（ms）
+ *  - stopCondKind: "none" | "snap" | "var" | "event"
+ */
+data class RunOptions(
+    val maxRounds: Int = 0,
+    val maxTimeMs: Int = 0,
+    val stopCondKind: String = "none",
+    val stopNotFound: Boolean = false,
+    val stopSnapId: String = "",
+    val stopThresholdOverride: Float = 0f,
+    val stopVarName: String = "",
+    val stopVarTargetMode: String = "value",
+    val stopCmpOp: String = ">=",
+    val stopCmpValue: Double = 0.0,
+    val stopEventId: String = ""
+) {
+    fun hasStopCondition(): Boolean = when (stopCondKind) {
+        "snap" -> stopSnapId.isNotBlank()
+        "var" -> stopVarName.isNotBlank()
+        "event" -> stopEventId.isNotBlank()
+        else -> false
+    }
+
+    fun isDefault(): Boolean = maxRounds <= 0 && maxTimeMs <= 0 && !hasStopCondition()
+
+    fun describeSummary(flow: Flow): String {
+        val parts = ArrayList<String>()
+        if (maxRounds > 0) parts.add("最多 ${maxRounds} 轮")
+        if (maxTimeMs > 0) {
+            val sec = maxTimeMs / 1000
+            parts.add("限时 ${if (maxTimeMs % 1000 == 0) "${sec}秒" else "${maxTimeMs}ms"}")
+        }
+        if (hasStopCondition()) {
+            val condDesc = when (stopCondKind) {
+                "snap" -> {
+                    val nm = flow.snapshots.firstOrNull { it.id == stopSnapId }?.name?.ifBlank { stopSnapId } ?: stopSnapId
+                    (if (stopNotFound) "未检测到" else "检测到") + "[$nm]"
+                }
+                "var" -> {
+                    val core = ScriptLogic.formatVarCondShort(stopVarName, stopVarTargetMode, stopCmpOp, stopCmpValue)
+                    if (stopNotFound) "非($core)" else core
+                }
+                "event" -> {
+                    val nm = flow.events.firstOrNull { it.id == stopEventId }?.name?.ifBlank { stopEventId } ?: stopEventId
+                    (if (stopNotFound) "未触发" else "触发") + "事件[$nm]"
+                }
+                else -> ""
+            }
+            if (condDesc.isNotEmpty()) parts.add("终止条件: $condDesc")
+        }
+        return if (parts.isEmpty()) "默认" else parts.joinToString(" · ")
+    }
+}
+
 class FlowRunner(
     private val svc: ClickFlowService,
     private val flow: Flow,
     private val store: FlowStore,
-    private val listener: Listener
+    private val listener: Listener,
+    private val runOptions: RunOptions = RunOptions()
 ) {
     interface Listener {
         fun onLog(line: String)
@@ -40,21 +98,34 @@ class FlowRunner(
         fun onActive(compId: String?)
     }
 
-    private enum class Sig { NONE, BREAK, CONTINUE, STOP }
+    private sealed class Sig {
+        object NONE : Sig()
+        object BREAK : Sig()
+        object CONTINUE : Sig()
+        object STOP : Sig()
+        data class JUMP(val label: String) : Sig()
+    }
 
     private data class Find(val snap: Snapshot, val conf: Float, val left: Int, val top: Int)
     private data class ExecCtx(
         val flow: Flow,
         val imgDir: File,
         val ctxKey: String,
-        val scopedHits: MutableMap<String, Find> = HashMap()
+        val scopedHits: MutableMap<String, Find> = HashMap(),
+        val varValues: MutableMap<String, Double> = HashMap(),
+        val varRuns: MutableMap<String, Int> = HashMap()
     ) {
-        fun fork(extraHit: Find? = null): ExecCtx {
+        fun fork(extraHits: List<Find> = emptyList()): ExecCtx {
             val copy = HashMap(scopedHits)
-            if (extraHit != null) copy[extraHit.snap.id] = extraHit
-            return ExecCtx(flow, imgDir, ctxKey, copy)
+            for (h in extraHits) copy[h.snap.id] = h
+            return ExecCtx(flow, imgDir, ctxKey, copy, varValues, varRuns)
         }
+
+        fun fork(extraHit: Find?): ExecCtx =
+            if (extraHit == null) fork(emptyList()) else fork(listOf(extraHit))
     }
+
+    private var jumpGuardCount = 0
 
     private var job: Job? = null
     private val scope = CoroutineScope(Dispatchers.Default)
@@ -82,21 +153,88 @@ class FlowRunner(
 
     val isRunning: Boolean get() = job?.isActive == true
 
+    private fun initFlowVars(f: Flow, ctx: ExecCtx) {
+        for (v in f.variables) {
+            if (v.name.isNotBlank() && !ctx.varValues.containsKey(v.name)) {
+                ctx.varValues[v.name] = v.initialValue
+            }
+        }
+    }
+
+    private var runStartedAt = 0L
+    private var lastStopCheckAt = 0L
+    private var rootExecCtx: ExecCtx? = null
+    private var primaryOuterLoopCard: Card? = null
+
+    private fun prepareOuterLoopOverride() {
+        primaryOuterLoopCard = if (runOptions.maxRounds > 0) {
+            val topLoops = flow.program.filter { it.type == "while" || it.type == "whileClick" }
+            if (topLoops.size == 1) topLoops[0] else null
+        } else null
+    }
+
+    private suspend fun executeProgram(rootCtx: ExecCtx): Sig {
+        val hasTopLoop = flow.program.any { it.type == "while" || it.type == "whileClick" }
+        val repeatFlatOrMulti = !runOptions.isDefault() && (
+            !hasTopLoop ||
+                (primaryOuterLoopCard == null && runOptions.maxRounds > 0)
+            )
+        if (!repeatFlatOrMulti) {
+            val sig = execList(flow.program, rootCtx)
+            if (sig is Sig.JUMP) {
+                log("✗ goto［${sig.label}］：未找到对应游标标记")
+            }
+            return sig
+        }
+        var outerRounds = 0
+        while (true) {
+            checkActive()
+            if (runOptions.maxRounds > 0 && outerRounds >= runOptions.maxRounds) {
+                log("⏹ 已完成设定的 ${runOptions.maxRounds} 轮，停止运行")
+                return Sig.STOP
+            }
+            val limSig = checkStopLimits(rootCtx, forceScreen = outerRounds > 0)
+            if (limSig != Sig.NONE) return limSig
+            outerRounds++
+            if (runOptions.maxRounds > 0) {
+                log("↻ 第 $outerRounds/${runOptions.maxRounds} 轮")
+            }
+            val sig = execList(flow.program, rootCtx)
+            if (sig is Sig.JUMP) {
+                log("✗ goto［${sig.label}］：未找到对应游标标记")
+                return Sig.NONE
+            }
+            if (sig == Sig.STOP) return Sig.STOP
+            clearCache()
+            val afterSig = checkStopLimits(rootCtx, forceScreen = true)
+            if (afterSig != Sig.NONE) return afterSig
+            delay(16L)
+        }
+    }
+
     fun start() {
         if (isRunning) return
-        val rootCtx = ExecCtx(flow, store.imgDir, "")
+        val rootCtx = ExecCtx(flow, store.imgDir, "").also { initFlowVars(flow, it) }
         val initialFuncId = store.editingFuncId
         job = scope.launch {
             listener.onRunning(true)
             log("▶ 开始: ${flow.name}")
+            if (!runOptions.isDefault()) {
+                log("⚙ 临时运行设置：${runOptions.describeSummary(flow)}")
+            }
             try {
                 clearCache()
                 pendingTaps.clear()
                 resolving.clear()
                 funcFlowCache.clear()
                 funcStack.clear()
+                jumpGuardCount = 0
+                runStartedAt = System.currentTimeMillis()
+                lastStopCheckAt = 0L
+                rootExecCtx = rootCtx
+                prepareOuterLoopOverride()
                 if (!initialFuncId.isNullOrBlank()) funcStack.add(initialFuncId)
-                execList(flow.program, rootCtx)
+                executeProgram(rootCtx)
                 flushPendingTaps()
                 log("■ 流程结束")
             } catch (c: CancellationException) {
@@ -108,11 +246,38 @@ class FlowRunner(
                 cancelBgJobs()
                 pendingTaps.clear()
                 funcStack.clear()
+                rootExecCtx = null
+                primaryOuterLoopCard = null
                 clearCache()
                 listener.onActive(null)
                 listener.onRunning(false)
             }
         }
+    }
+
+    internal suspend fun runSyncForTest(): Pair<Map<String, Double>, Map<String, Int>> {
+        val rootCtx = ExecCtx(flow, store.imgDir, "").also { initFlowVars(flow, it) }
+        clearCache()
+        pendingTaps.clear()
+        resolving.clear()
+        funcFlowCache.clear()
+        funcStack.clear()
+        jumpGuardCount = 0
+        runStartedAt = System.currentTimeMillis()
+        lastStopCheckAt = 0L
+        rootExecCtx = rootCtx
+        prepareOuterLoopOverride()
+        try {
+            executeProgram(rootCtx)
+        } finally {
+            cancelBgJobs()
+            pendingTaps.clear()
+            funcStack.clear()
+            rootExecCtx = null
+            primaryOuterLoopCard = null
+            clearCache()
+        }
+        return rootCtx.varValues to rootCtx.varRuns
     }
 
     fun stopNow() {
@@ -159,17 +324,79 @@ class FlowRunner(
 
     // ---------------- 执行 ----------------
 
-    private suspend fun execList(cards: List<Card>, ctx: ExecCtx): Sig {
+    private fun findCursorPath(cards: List<Card>, label: String): List<Int>? {
+        if (label.isBlank()) return null
+        for (idx in cards.indices) {
+            val c = cards[idx]
+            if (c.type == "cursor" && c.jumpLabel == label) return listOf(idx)
+            if (c.body.isNotEmpty()) {
+                val sub = findCursorPath(c.body, label)
+                if (sub != null) return listOf(idx) + sub
+            }
+        }
+        return null
+    }
+
+    private suspend fun execList(cards: List<Card>, ctx: ExecCtx, jumpLabel: String? = null): Sig {
         var i = 0
+        var pendingJumpPath: List<Int>? = if (jumpLabel != null) findCursorPath(cards, jumpLabel) else null
+        if (pendingJumpPath != null && pendingJumpPath.size == 1) {
+            i = pendingJumpPath[0] + 1
+            pendingJumpPath = null
+        }
+
         while (i < cards.size) {
             checkActive()
+            val stopSig = checkStopLimits(ctx)
+            if (stopSig != Sig.NONE) {
+                flushPendingTaps()
+                return stopSig
+            }
+            if (pendingJumpPath != null && pendingJumpPath.size > 1) {
+                val targetBlockIdx = pendingJumpPath[0]
+                if (targetBlockIdx in cards.indices) {
+                    val sig = execList(cards[targetBlockIdx].body, ctx.fork(), jumpLabel)
+                    pendingJumpPath = null
+                    if (sig is Sig.JUMP) {
+                        val sameLevelIdx = cards.indexOfFirst { it.type == "cursor" && it.jumpLabel == sig.label }
+                        if (sameLevelIdx >= 0) {
+                            jumpYield()
+                            i = sameLevelIdx + 1
+                            continue
+                        }
+                        val path = findCursorPath(cards, sig.label)
+                        if (path != null) {
+                            jumpYield()
+                            if (path.size == 1) {
+                                i = path[0] + 1
+                                continue
+                            } else {
+                                pendingJumpPath = path
+                                i = path[0]
+                                continue
+                            }
+                        }
+                        flushPendingTaps()
+                        return sig
+                    }
+                    if (sig != Sig.NONE) {
+                        flushPendingTaps()
+                        return sig
+                    }
+                    i = targetBlockIdx + 1
+                    continue
+                } else {
+                    pendingJumpPath = null
+                }
+            }
+
             val c = cards[i]
             // 相邻的非阻塞点击攒成一批同时发出；遇到其它积木先把手头这批发掉
             if (!(c.type == "tap" && !c.blocking)) flushPendingTaps()
             if (CardRules.isBranchStarter(c.type)) {
-                // 收集同层分支链：if / clickIf 后跟 0~n 个 elif / elseClickIf，末尾可选 0~1 个 else / elseClick
+                // 收集同层分支链：if / clickIf / ifGoto 后跟 0~n 个 elif / elseClickIf / elifGoto，末尾可选 0~1 个 else / elseClick / elseGoto
                 val j = CardRules.chainEnd(cards, i)
-                var sig = Sig.NONE
+                var sig: Sig = Sig.NONE
                 var matched = false
                 for (k in i until j) {
                     val b = cards[k]
@@ -183,6 +410,12 @@ class FlowRunner(
                         "elseClick" -> {
                             matched = true
                             execClickOrDragCard(b, ctx)
+                            break
+                        }
+                        "elseGoto" -> {
+                            matched = true
+                            log("else goto → ［${b.jumpLabel}］")
+                            sig = if (b.jumpLabel.isBlank()) Sig.NONE else Sig.JUMP(b.jumpLabel)
                             break
                         }
                         "clickIf", "elseClickIf" -> {
@@ -203,13 +436,23 @@ class FlowRunner(
                                 }
                             }
                         }
+                        "ifGoto", "elifGoto" -> {
+                            val (ok, _) = evalCondWithHits(b, ctx)
+                            if (ok) {
+                                log("${b.type} ${condText(b, ctx)} → goto［${b.jumpLabel}］")
+                                matched = true
+                                sig = if (b.jumpLabel.isBlank()) Sig.NONE else Sig.JUMP(b.jumpLabel)
+                                break
+                            } else {
+                                log("${b.type} ${condText(b, ctx)} → 不成立")
+                            }
+                        }
                         else -> {
-                            val (ok, hit) = evalCondWithHit(b, ctx)
+                            val (ok, hits) = evalCondWithHits(b, ctx)
                             if (ok) {
                                 log("${b.type} ${condText(b, ctx)} → 成立")
                                 matched = true
-                                val passedHit = if (!b.notFound) hit else null
-                                sig = execList(b.body, ctx.fork(passedHit))
+                                sig = execList(b.body, ctx.fork(hits))
                                 break
                             } else {
                                 log("${b.type} ${condText(b, ctx)} → 不成立")
@@ -218,6 +461,22 @@ class FlowRunner(
                     }
                 }
                 if (!matched) log("分支链无命中（无 else），跳过")
+                if (sig is Sig.JUMP) {
+                    val path = findCursorPath(cards, sig.label)
+                    if (path != null) {
+                        jumpYield()
+                        if (path.size == 1) {
+                            i = path[0] + 1
+                            continue
+                        } else {
+                            pendingJumpPath = path
+                            i = path[0]
+                            continue
+                        }
+                    }
+                    flushPendingTaps()
+                    return sig
+                }
                 if (sig != Sig.NONE) { flushPendingTaps(); return sig }
                 i = j
                 continue
@@ -229,6 +488,22 @@ class FlowRunner(
                 continue
             }
             val sig = execCard(c, ctx)
+            if (sig is Sig.JUMP) {
+                val path = findCursorPath(cards, sig.label)
+                if (path != null) {
+                    jumpYield()
+                    if (path.size == 1) {
+                        i = path[0] + 1
+                        continue
+                    } else {
+                        pendingJumpPath = path
+                        i = path[0]
+                        continue
+                    }
+                }
+                flushPendingTaps()
+                return sig
+            }
             if (sig != Sig.NONE) { flushPendingTaps(); return sig }
             i++
         }
@@ -236,12 +511,24 @@ class FlowRunner(
         return Sig.NONE
     }
 
+    private suspend fun jumpYield() {
+        checkActive()
+        jumpGuardCount++
+        if (jumpGuardCount % 16 == 0) {
+            delay(1L)
+            clearCache()
+        } else {
+            kotlinx.coroutines.yield()
+        }
+    }
+
     private suspend fun execCard(card: Card, ctx: ExecCtx): Sig {
         when (card.type) {
             "delay" -> {
                 if (card.ms > 0) {
-                    delay(card.ms.toLong())
+                    val sig = delayWithStopCheck(card.ms.toLong(), ctx)
                     clearCache()
+                    if (sig != Sig.NONE) return sig
                 }
                 return Sig.NONE
             }
@@ -339,14 +626,18 @@ class FlowRunner(
                 }
                 log("▶ 调用 func［${fnFlow.name}］")
                 funcStack.add(fid)
+                var fnSig: Sig = Sig.NONE
                 try {
-                    val fnCtx = ExecCtx(fnFlow, store.funcImgDir(fid), fid)
-                    execList(fnFlow.program, fnCtx)
+                    val fnCtx = ExecCtx(fnFlow, store.funcImgDir(fid), fid).also { initFlowVars(fnFlow, it) }
+                    fnSig = execList(fnFlow.program, fnCtx)
+                    if (fnSig is Sig.JUMP) {
+                        log("✗ func［${fnFlow.name}］内部 goto［${fnSig.label}］未找到游标")
+                    }
                 } finally {
                     funcStack.removeAt(funcStack.lastIndex)
                 }
                 log("◀ 返回 func［${fnFlow.name}］")
-                return Sig.NONE
+                return if (fnSig == Sig.STOP) Sig.STOP else Sig.NONE
             }
 
             "multiTap" -> {
@@ -420,43 +711,56 @@ class FlowRunner(
             "while" -> {
                 val t0 = System.currentTimeMillis()
                 var rounds = 0
-                val hasCond = card.snapId.isNotBlank()
-                val limits = card.maxRounds > 0 || card.maxTimeMs > 0
+                val isPrimaryOverride = card === primaryOuterLoopCard && runOptions.maxRounds > 0
+                val effectiveMaxRounds = if (isPrimaryOverride) runOptions.maxRounds else card.maxRounds
+                val hasCond = cardHasCondition(card)
+                val limits = effectiveMaxRounds > 0 || card.maxTimeMs > 0
                 if (!hasCond && !limits) {
                     log("while 1：无限循环（靠 break 或停止键退出）")
                 } else {
-                    log("while 开始：${whileTitle(card, ctx)}")
+                    val suffix = if (isPrimaryOverride) "（临时限制 ${effectiveMaxRounds} 轮）" else ""
+                    log("while 开始：${whileTitle(card, ctx)}$suffix")
                 }
                 while (true) {
                     checkActive()
-                    if (card.maxRounds > 0 && rounds >= card.maxRounds) {
-                        log("while 达到循环次数上限 ${card.maxRounds}，退出")
+                    val stopSig = checkStopLimits(ctx, forceScreen = rounds > 0 && cachedFrame == null)
+                    if (stopSig != Sig.NONE) return stopSig
+                    if (effectiveMaxRounds > 0 && rounds >= effectiveMaxRounds) {
+                        if (isPrimaryOverride) {
+                            log("⏹ 已完成设定的 ${effectiveMaxRounds} 轮，停止运行")
+                            return Sig.STOP
+                        }
+                        log("while 达到循环次数上限 $effectiveMaxRounds，退出")
                         break
                     }
                     if (card.maxTimeMs > 0 && System.currentTimeMillis() - t0 >= card.maxTimeMs) {
                         log("while 达到运行时间上限 ${card.maxTimeMs}ms，退出")
                         break
                     }
-                    var iterHit: Find? = null
+                    var iterHits: List<Find> = emptyList()
                     if (hasCond) {
-                        val (ok, hit) = evalCondWithHit(card, ctx)
+                        val (ok, hits) = evalCondWithHits(card, ctx)
                         if (!ok) {
                             log("while ${condText(card, ctx)} 不成立，退出（共 $rounds 轮）")
                             break
                         }
-                        if (!card.notFound) iterHit = hit
+                        iterHits = hits
                     }
                     val roundStart = System.currentTimeMillis()
                     rounds++
-                    val sig = execList(card.body, ctx.fork(iterHit))
+                    val sig = execList(card.body, ctx.fork(iterHits))
                     if (sig == Sig.BREAK) {
                         log("while 收到 break（共 $rounds 轮）")
                         break
                     }
-                    if (sig == Sig.STOP) break
+                    if (sig == Sig.STOP) return Sig.STOP
+                    if (sig is Sig.JUMP) return sig
                     if (card.intervalMs > 0) {
                         val remain = card.intervalMs.toLong() - (System.currentTimeMillis() - roundStart)
-                        if (remain > 0L) delay(remain)
+                        if (remain > 0L) {
+                            val dSig = delayWithStopCheck(remain, ctx)
+                            if (dSig != Sig.NONE) return dSig
+                        }
                     } else if (!hasCond && card.body.isEmpty()) {
                         // 空体无限循环避免占满 CPU 影响停止响应
                         delay(16L)
@@ -469,20 +773,73 @@ class FlowRunner(
                 return Sig.NONE
             }
 
+            "whileClick" -> {
+                if (!cardHasCondition(card)) {
+                    log("✗ while click：未配置条件")
+                    return Sig.NONE
+                }
+                val t0 = System.currentTimeMillis()
+                var rounds = 0
+                val isPrimaryOverride = card === primaryOuterLoopCard && runOptions.maxRounds > 0
+                val effectiveMaxRounds = if (isPrimaryOverride) runOptions.maxRounds else card.maxRounds
+                val iv = if (card.intervalMs > 0) card.intervalMs.toLong() else 100L
+                val suffix = if (isPrimaryOverride) "（临时限制 ${effectiveMaxRounds} 轮）" else ""
+                log("while click 开始：${condText(card, ctx)}$suffix")
+                while (true) {
+                    checkActive()
+                    val stopSig = checkStopLimits(ctx, forceScreen = rounds > 0 && cachedFrame == null)
+                    if (stopSig != Sig.NONE) return stopSig
+                    if (effectiveMaxRounds > 0 && rounds >= effectiveMaxRounds) {
+                        if (isPrimaryOverride) {
+                            log("⏹ 已完成设定的 ${effectiveMaxRounds} 轮，停止运行")
+                            return Sig.STOP
+                        }
+                        log("while click 达到上限 $effectiveMaxRounds 轮，退出")
+                        break
+                    }
+                    if (card.maxTimeMs > 0 && System.currentTimeMillis() - t0 >= card.maxTimeMs) {
+                        log("while click 达到时间上限 ${card.maxTimeMs}ms，退出")
+                        break
+                    }
+                    val (ok, hits) = evalCondWithHits(card, ctx)
+                    if (!ok) {
+                        log("while click ${condText(card, ctx)} 不成立，退出（共 $rounds 轮）")
+                        break
+                    }
+                    rounds++
+                    val roundStart = System.currentTimeMillis()
+                    execClickOrDragCard(card, ctx.fork(hits), condLabel = condText(card, ctx))
+                    flushPendingTaps()
+                    val remain = iv - (System.currentTimeMillis() - roundStart)
+                    if (remain > 0L) {
+                        val dSig = delayWithStopCheck(remain, ctx)
+                        if (dSig != Sig.NONE) return dSig
+                    } else {
+                        kotlinx.coroutines.yield()
+                    }
+                    clearCache()
+                }
+                return Sig.NONE
+            }
+
             "delayUntil" -> {
-                if (card.snapId.isBlank()) {
-                    log("✗ DelayUntil：未绑定快照")
+                if (!cardHasCondition(card)) {
+                    log("✗ DelayUntil：未绑定条件")
                     return Sig.NONE
                 }
                 val t0 = System.currentTimeMillis()
                 val iv = if (card.intervalMs > 0) card.intervalMs.toLong() else 100L
+                var matchedHits: List<Find> = emptyList()
+                var matchedOk = false
                 while (true) {
                     checkActive()
-                    val (ok, hit) = evalCondWithHit(card, ctx)
+                    val stopSig = checkStopLimits(ctx)
+                    if (stopSig != Sig.NONE) return stopSig
+                    val (ok, hits) = evalCondWithHits(card, ctx)
                     if (ok) {
-                        if (!card.notFound && hit != null) {
-                            ctx.scopedHits[hit.snap.id] = hit
-                        }
+                        for (h in hits) ctx.scopedHits[h.snap.id] = h
+                        matchedHits = hits
+                        matchedOk = true
                         log("等待直到 ${condText(card, ctx)} → 成立（等待 ${System.currentTimeMillis() - t0}ms）")
                         break
                     }
@@ -493,7 +850,71 @@ class FlowRunner(
                     delay(iv)
                     clearCache()
                 }
+                if (matchedOk && card.postClick) {
+                    execClickOrDragCard(card, ctx.fork(matchedHits), condLabel = "DelayUntil命中")
+                }
                 return Sig.NONE
+            }
+
+            "varSet" -> {
+                val nm = card.varName.trim()
+                if (nm.isEmpty()) {
+                    log("✗ 赋值：未指定变量名")
+                    return Sig.NONE
+                }
+                ctx.varValues[nm] = card.varValue
+                val runs = (ctx.varRuns[nm] ?: 0) + 1
+                ctx.varRuns[nm] = runs
+                log("赋值［$nm］= ${ScriptLogic.formatNum(card.varValue)}（运行第 $runs 次）")
+                return Sig.NONE
+            }
+
+            "varStep" -> {
+                val nm = card.varName.trim()
+                if (nm.isEmpty()) {
+                    log("✗ 自增/自减：未指定变量名")
+                    return Sig.NONE
+                }
+                val next = (ctx.varValues[nm] ?: 0.0) + card.varDelta
+                ctx.varValues[nm] = next
+                val runs = (ctx.varRuns[nm] ?: 0) + 1
+                ctx.varRuns[nm] = runs
+                val deltaStr = (if (card.varDelta >= 0) "+" else "") + ScriptLogic.formatNum(card.varDelta)
+                log("计数［$nm］$deltaStr → ${ScriptLogic.formatNum(next)}（运行第 $runs 次）")
+                return Sig.NONE
+            }
+
+            "varExpr" -> {
+                val nm = card.varName.trim()
+                if (nm.isEmpty()) {
+                    log("✗ 算式：未指定结果变量名")
+                    return Sig.NONE
+                }
+                val res = ExprEval.eval(card.expr, ctx.varValues, ctx.varRuns)
+                if (res.isFailure) {
+                    log("✗ 算式［$nm = ${card.expr}］失败：${res.exceptionOrNull()?.message}")
+                } else {
+                    val v = res.getOrThrow()
+                    ctx.varValues[nm] = v
+                    val runs = (ctx.varRuns[nm] ?: 0) + 1
+                    ctx.varRuns[nm] = runs
+                    log("算式［$nm = ${card.expr}］→ ${ScriptLogic.formatNum(v)}（运行第 $runs 次）")
+                }
+                return Sig.NONE
+            }
+
+            "cursor" -> {
+                return Sig.NONE
+            }
+
+            "goto" -> {
+                val lbl = card.jumpLabel.trim()
+                if (lbl.isEmpty()) {
+                    log("✗ goto：未指定游标标记")
+                    return Sig.NONE
+                }
+                log("↪ goto［$lbl］")
+                return Sig.JUMP(lbl)
             }
 
             "break" -> return Sig.BREAK
@@ -511,6 +932,8 @@ class FlowRunner(
         val head = when (card.type) {
             "clickIf" -> "click if"
             "elseClickIf" -> "else click if"
+            "whileClick" -> "while click"
+            "delayUntil" -> "DelayUntil Click"
             else -> "else click"
         }
         val tag = if (condLabel.isNotEmpty()) "$head $condLabel → " else "$head "
@@ -556,26 +979,234 @@ class FlowRunner(
         }
     }
 
+    // ---------------- 临时终止条件与限时检查 ----------------
+
+    private suspend fun delayWithStopCheck(totalMs: Long, ctx: ExecCtx): Sig {
+        if (totalMs <= 0L) return Sig.NONE
+        if (runOptions.maxTimeMs <= 0 && !runOptions.hasStopCondition()) {
+            delay(totalMs)
+            return Sig.NONE
+        }
+        var left = totalMs
+        while (left > 0L) {
+            checkActive()
+            val lim = checkStopLimits(ctx, forceScreen = false)
+            if (lim != Sig.NONE) return lim
+            val step = left.coerceAtMost(200L)
+            delay(step)
+            left -= step
+            if (left > 0L && (runOptions.stopCondKind == "snap" || runOptions.stopCondKind == "event")) {
+                clearCache()
+            }
+        }
+        return checkStopLimits(ctx, forceScreen = false)
+    }
+
+    private fun buildStopCondCard(): Card = Card(
+        condKind = runOptions.stopCondKind,
+        notFound = runOptions.stopNotFound,
+        snapId = runOptions.stopSnapId,
+        thresholdOverride = runOptions.stopThresholdOverride,
+        varName = runOptions.stopVarName,
+        varTargetMode = runOptions.stopVarTargetMode,
+        cmpOp = runOptions.stopCmpOp,
+        cmpValue = runOptions.stopCmpValue,
+        eventId = runOptions.stopEventId
+    )
+
+    private suspend fun checkStopLimits(ctx: ExecCtx, forceScreen: Boolean = false): Sig {
+        if (runOptions.maxTimeMs > 0 && runStartedAt > 0L) {
+            if (System.currentTimeMillis() - runStartedAt >= runOptions.maxTimeMs) {
+                log("⏹ 达到临时时长上限 ${formatMs(runOptions.maxTimeMs)}，停止运行")
+                return Sig.STOP
+            }
+        }
+        if (!runOptions.hasStopCondition()) return Sig.NONE
+        val evalCtx = rootExecCtx ?: ctx
+        val stopCard = buildStopCondCard()
+        val now = System.currentTimeMillis()
+        val matched: Boolean = when (runOptions.stopCondKind) {
+            "var" -> evalCondWithHits(stopCard, evalCtx).first
+            "event" -> {
+                val shouldCheck = cachedFrame != null || forceScreen || (now - lastStopCheckAt >= 260L)
+                if (!shouldCheck) false else {
+                    lastStopCheckAt = now
+                    val ev = evalCtx.flow.events.firstOrNull { it.id == stopCard.eventId }
+                    if (ev == null) false else {
+                        val (ok, _) = evalEventWithFrameReuse(ev, evalCtx)
+                        if (stopCard.notFound) !ok else ok
+                    }
+                }
+            }
+            "snap" -> {
+                val shouldCheck = cachedFrame != null || forceScreen || (now - lastStopCheckAt >= 260L)
+                if (!shouldCheck) false else {
+                    lastStopCheckAt = now
+                    val snap = evalCtx.flow.snapshots.firstOrNull { it.id == stopCard.snapId }
+                    if (snap == null) false else {
+                        val th = if (stopCard.thresholdOverride > 0f) stopCard.thresholdOverride else snap.threshold
+                        val hit = locate(snap, fresh = (cachedFrame == null), threshold = th, ctx = evalCtx)
+                        if (stopCard.notFound) hit == null else hit != null
+                    }
+                }
+            }
+            else -> false
+        }
+        if (matched) {
+            log("⏹ 触发临时终止条件：${condText(stopCard, evalCtx)}，停止运行")
+            return Sig.STOP
+        }
+        return Sig.NONE
+    }
+
+    private suspend fun evalEventWithFrameReuse(ev: EventDef, ctx: ExecCtx): Pair<Boolean, List<Find>> {
+        if (ev.items.isEmpty()) return false to emptyList()
+        var acc = ev.logic != "OR"
+        var freshNext = (cachedFrame == null)
+        val positiveHits = ArrayList<Find>()
+        for (item in ev.items) {
+            val raw: Boolean = when (item.kind) {
+                "var" -> {
+                    val nm = item.varCond.varName
+                    val actual = if (item.varCond.targetMode == "runs") {
+                        (ctx.varRuns[nm] ?: 0).toDouble()
+                    } else {
+                        ctx.varValues[nm] ?: 0.0
+                    }
+                    ScriptLogic.compareNum(actual, item.varCond.cmpOp, item.varCond.cmpValue)
+                }
+                else -> {
+                    val snap = item.snapId.takeIf { it.isNotBlank() }
+                        ?.let { id -> ctx.flow.snapshots.firstOrNull { it.id == id } }
+                    if (snap == null) false else {
+                        val th = if (item.thresholdOverride > 0f) item.thresholdOverride else snap.threshold
+                        val hit = locate(snap, fresh = freshNext, threshold = th, ctx = ctx)
+                        freshNext = false
+                        if (hit != null && !item.negate && !ev.negate) positiveHits.add(hit)
+                        hit != null
+                    }
+                }
+            }
+            val res = if (item.negate) !raw else raw
+            if (ev.logic == "OR") {
+                if (res) { acc = true; break }
+            } else {
+                if (!res) { acc = false; break }
+            }
+        }
+        val finalOk = if (ev.negate) !acc else acc
+        return finalOk to (if (finalOk && !ev.negate) positiveHits else emptyList())
+    }
+
     // ---------------- 条件 / 快照查找 ----------------
 
-    private suspend fun evalCondWithHit(card: Card, ctx: ExecCtx): Pair<Boolean, Find?> {
-        if (card.snapId.isBlank()) return false to null
-        val snap = ctx.flow.snapshots.firstOrNull { it.id == card.snapId } ?: return false to null
-        val th = if (card.thresholdOverride > 0f) card.thresholdOverride else snap.threshold
-        val hit = locate(snap, fresh = true, threshold = th, ctx = ctx)
-        val ok = if (card.notFound) hit == null else hit != null
-        return ok to hit
+    private fun cardHasCondition(card: Card): Boolean = when (card.condKind) {
+        "var" -> card.varName.isNotBlank()
+        "event" -> card.eventId.isNotBlank()
+        else -> card.snapId.isNotBlank()
+    }
+
+    private suspend fun evalEventSuspend(ev: EventDef, ctx: ExecCtx): Pair<Boolean, List<Find>> {
+        if (ev.items.isEmpty()) return false to emptyList()
+        var acc = ev.logic != "OR"
+        var freshNext = true
+        val positiveHits = ArrayList<Find>()
+        for (item in ev.items) {
+            val raw: Boolean = when (item.kind) {
+                "var" -> {
+                    val nm = item.varCond.varName
+                    val actual = if (item.varCond.targetMode == "runs") {
+                        (ctx.varRuns[nm] ?: 0).toDouble()
+                    } else {
+                        ctx.varValues[nm] ?: 0.0
+                    }
+                    ScriptLogic.compareNum(actual, item.varCond.cmpOp, item.varCond.cmpValue)
+                }
+                else -> {
+                    val snap = item.snapId.takeIf { it.isNotBlank() }
+                        ?.let { id -> ctx.flow.snapshots.firstOrNull { it.id == id } }
+                    if (snap == null) {
+                        false
+                    } else {
+                        val th = if (item.thresholdOverride > 0f) item.thresholdOverride else snap.threshold
+                        val hit = locate(snap, fresh = freshNext, threshold = th, ctx = ctx)
+                        freshNext = false
+                        if (hit != null && !item.negate && !ev.negate) positiveHits.add(hit)
+                        hit != null
+                    }
+                }
+            }
+            val res = if (item.negate) !raw else raw
+            if (ev.logic == "OR") {
+                if (res) {
+                    acc = true
+                    break
+                }
+            } else {
+                if (!res) {
+                    acc = false
+                    break
+                }
+            }
+        }
+        val finalOk = if (ev.negate) !acc else acc
+        return finalOk to (if (finalOk && !ev.negate) positiveHits else emptyList())
+    }
+
+    private suspend fun evalCondWithHits(card: Card, ctx: ExecCtx): Pair<Boolean, List<Find>> {
+        return when (card.condKind) {
+            "var" -> {
+                val nm = card.varName
+                if (nm.isBlank()) return false to emptyList()
+                val actual = if (card.varTargetMode == "runs") {
+                    (ctx.varRuns[nm] ?: 0).toDouble()
+                } else {
+                    ctx.varValues[nm] ?: 0.0
+                }
+                val raw = ScriptLogic.compareNum(actual, card.cmpOp, card.cmpValue)
+                val ok = if (card.notFound) !raw else raw
+                ok to emptyList()
+            }
+            "event" -> {
+                val ev = ctx.flow.events.firstOrNull { it.id == card.eventId } ?: return false to emptyList()
+                val (ok, hits) = evalEventSuspend(ev, ctx)
+                val finalOk = if (card.notFound) !ok else ok
+                finalOk to (if (!card.notFound) hits else emptyList())
+            }
+            else -> {
+                if (card.snapId.isBlank()) return false to emptyList()
+                val snap = ctx.flow.snapshots.firstOrNull { it.id == card.snapId } ?: return false to emptyList()
+                val th = if (card.thresholdOverride > 0f) card.thresholdOverride else snap.threshold
+                val hit = locate(snap, fresh = true, threshold = th, ctx = ctx)
+                val ok = if (card.notFound) hit == null else hit != null
+                val hits = if (!card.notFound && hit != null) listOf(hit) else emptyList()
+                ok to hits
+            }
+        }
     }
 
     private fun condText(card: Card, ctx: ExecCtx): String {
-        val snap = ctx.flow.snapshots.firstOrNull { it.id == card.snapId }
-        val nm = snap?.name?.takeIf { it.isNotBlank() } ?: "未绑定快照"
-        return (if (card.notFound) "未检测到" else "检测到") + "［$nm］"
+        return when (card.condKind) {
+            "var" -> {
+                val core = ScriptLogic.formatVarCondShort(card.varName, card.varTargetMode, card.cmpOp, card.cmpValue)
+                if (card.notFound) "非($core)" else core
+            }
+            "event" -> {
+                val ev = ctx.flow.events.firstOrNull { it.id == card.eventId }
+                val nm = ev?.name?.takeIf { it.isNotBlank() } ?: "未选事件"
+                (if (card.notFound) "未触发" else "触发") + "事件［$nm］"
+            }
+            else -> {
+                val snap = ctx.flow.snapshots.firstOrNull { it.id == card.snapId }
+                val nm = snap?.name?.takeIf { it.isNotBlank() } ?: "未绑定快照"
+                (if (card.notFound) "未检测到" else "检测到") + "［$nm］"
+            }
+        }
     }
 
     private fun whileTitle(card: Card, ctx: ExecCtx): String {
         val parts = ArrayList<String>()
-        if (card.snapId.isNotBlank()) parts.add(condText(card, ctx))
+        if (cardHasCondition(card)) parts.add(condText(card, ctx))
         if (card.maxRounds > 0) parts.add("循环次数<${card.maxRounds}")
         if (card.maxTimeMs > 0) parts.add("运行时间<${formatMs(card.maxTimeMs)}")
         if (card.intervalMs > 0) parts.add("每轮间隔≥${formatMs(card.intervalMs)}")

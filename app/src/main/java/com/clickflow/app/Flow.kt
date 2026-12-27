@@ -135,7 +135,9 @@ data class Snapshot(
     var maskFile: String = "",
     var extraFiles: MutableList<String> = mutableListOf(),
     var dynMode: String = "",
-    var dynFrames: Int = 0
+    var dynFrames: Int = 0,
+    var globalId: String = "",
+    var tplId: String = ""
 ) {
     fun rel(id: String): RelPoint? = rels.firstOrNull { it.id == id }
 
@@ -156,6 +158,8 @@ data class Snapshot(
         }
         if (dynMode.isNotBlank()) put("dynMode", dynMode)
         if (dynFrames > 0) put("dynFrames", dynFrames)
+        if (globalId.isNotBlank()) put("globalId", globalId)
+        if (tplId.isNotBlank()) put("tplId", tplId)
         val arr = JSONArray()
         rels.forEach { arr.put(it.toJson()) }
         put("rels", arr)
@@ -181,7 +185,9 @@ data class Snapshot(
                 roiB = o.optString("roiB", ""),
                 maskFile = o.optString("maskFile", ""),
                 dynMode = o.optString("dynMode", ""),
-                dynFrames = o.optInt("dynFrames", 0).coerceAtLeast(0)
+                dynFrames = o.optInt("dynFrames", 0).coerceAtLeast(0),
+                globalId = o.optString("globalId", ""),
+                tplId = o.optString("tplId", "")
             )
             val ea = o.optJSONArray("extraFiles")
             if (ea != null) for (i in 0 until ea.length()) {
@@ -234,6 +240,19 @@ data class Card(
     var dragMode: Boolean = false,
     var detached: Boolean = false,
     var ms: Int = 500,
+    var postClick: Boolean = false,
+    /** "snap" | "var" | "event" */
+    var condKind: String = "snap",
+    var eventId: String = "",
+    var varName: String = "",
+    var varValue: Double = 0.0,
+    var varDelta: Double = 1.0,
+    var expr: String = "",
+    /** "value" | "runs" */
+    var varTargetMode: String = "value",
+    var cmpOp: String = "==",
+    var cmpValue: Double = 0.0,
+    var jumpLabel: String = "",
     var body: MutableList<Card> = mutableListOf()
 ) {
     fun fresh(): Card = copy(
@@ -295,6 +314,17 @@ data class Card(
         put("repeatCount", repeatCount); put("dragMode", dragMode)
         if (detached) put("detached", true)
         put("ms", ms)
+        if (postClick) put("postClick", true)
+        if (condKind != "snap") put("condKind", condKind)
+        if (eventId.isNotEmpty()) put("eventId", eventId)
+        if (varName.isNotEmpty()) put("varName", varName)
+        if (varValue != 0.0) put("varValue", varValue)
+        if (varDelta != 1.0) put("varDelta", varDelta)
+        if (expr.isNotEmpty()) put("expr", expr)
+        if (varTargetMode != "value") put("varTargetMode", varTargetMode)
+        if (cmpOp != "==") put("cmpOp", cmpOp)
+        if (cmpValue != 0.0) put("cmpValue", cmpValue)
+        if (jumpLabel.isNotEmpty()) put("jumpLabel", jumpLabel)
         val arr = JSONArray()
         body.forEach { arr.put(it.toJson()) }
         put("body", arr)
@@ -304,6 +334,9 @@ data class Card(
         fun fromJson(o: JSONObject): Card {
             val rawType = o.optString("type", "delay")
             val normalizedType = if (rawType == "path") "drag" else rawType
+            val ck = o.optString("condKind", "snap").let {
+                if (it == "var" || it == "event") it else "snap"
+            }
             val c = Card(
                 type = normalizedType,
                 ptA = o.optString("ptA", ""),
@@ -322,7 +355,18 @@ data class Card(
                 repeatCount = o.optInt("repeatCount", 5).coerceAtLeast(1),
                 dragMode = o.optBoolean("dragMode", false),
                 detached = o.optBoolean("detached", false),
-                ms = o.optInt("ms", 500)
+                ms = o.optInt("ms", 500),
+                postClick = o.optBoolean("postClick", false),
+                condKind = ck,
+                eventId = o.optString("eventId", ""),
+                varName = o.optString("varName", ""),
+                varValue = o.optDouble("varValue", 0.0),
+                varDelta = o.optDouble("varDelta", 1.0),
+                expr = o.optString("expr", ""),
+                varTargetMode = o.optString("varTargetMode", "value").let { if (it == "runs") "runs" else "value" },
+                cmpOp = ScriptLogic.normalizeCmpOp(o.optString("cmpOp", "==")),
+                cmpValue = o.optDouble("cmpValue", 0.0),
+                jumpLabel = o.optString("jumpLabel", "")
             )
             val pa = o.optJSONArray("ptPath")
             if (pa != null) for (i in 0 until pa.length()) {
@@ -335,7 +379,8 @@ data class Card(
             }
             if (c.dur < 1) {
                 val isDragLike = c.type == "drag" ||
-                    ((c.type == "clickIf" || c.type == "elseClickIf" || c.type == "elseClick") && c.dragMode)
+                    ((c.type == "clickIf" || c.type == "elseClickIf" || c.type == "elseClick" ||
+                        c.type == "whileClick" || (c.type == "delayUntil" && c.postClick)) && c.dragMode)
                 c.dur = if (isDragLike) 300 else 40
             }
             // 统一旧版 drag（仅 ptA/ptB）和旧版 path（ptPath + 总 dur）
@@ -367,6 +412,8 @@ data class Flow(
     var points: MutableList<Point> = mutableListOf(),
     var snapshots: MutableList<Snapshot> = mutableListOf(),
     var recordedPaths: MutableList<RecordedPath> = mutableListOf(),
+    var variables: MutableList<VarDef> = mutableListOf(),
+    var events: MutableList<EventDef> = mutableListOf(),
     var program: MutableList<Card> = mutableListOf()
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
@@ -376,6 +423,12 @@ data class Flow(
         val ss = JSONArray(); snapshots.forEach { ss.put(it.toJson()) }; put("snapshots", ss)
         if (recordedPaths.isNotEmpty()) {
             val rp = JSONArray(); recordedPaths.forEach { rp.put(it.toJson()) }; put("recordedPaths", rp)
+        }
+        if (variables.isNotEmpty()) {
+            val vs = JSONArray(); variables.forEach { vs.put(it.toJson()) }; put("variables", vs)
+        }
+        if (events.isNotEmpty()) {
+            val es = JSONArray(); events.forEach { es.put(it.toJson()) }; put("events", es)
         }
         val pg = JSONArray(); program.forEach { pg.put(it.toJson()) }; put("program", pg)
     }
@@ -398,6 +451,10 @@ data class Flow(
             if (ss != null) for (i in 0 until ss.length()) f.snapshots.add(Snapshot.fromJson(ss.getJSONObject(i)))
             val rp = o.optJSONArray("recordedPaths")
             if (rp != null) for (i in 0 until rp.length()) f.recordedPaths.add(RecordedPath.fromJson(rp.getJSONObject(i)))
+            val vs = o.optJSONArray("variables")
+            if (vs != null) for (i in 0 until vs.length()) f.variables.add(VarDef.fromJson(vs.getJSONObject(i)))
+            val es = o.optJSONArray("events")
+            if (es != null) for (i in 0 until es.length()) f.events.add(EventDef.fromJson(es.getJSONObject(i)))
             val pg = o.optJSONArray("program")
             if (pg != null) for (i in 0 until pg.length()) f.program.add(Card.fromJson(pg.getJSONObject(i)))
             return f
@@ -456,10 +513,11 @@ data class Flow(
             return result
         }
 
-        /** 清理指向已删除坐标点/快照/录制轨迹的悬空引用 */
+        /** 清理指向已删除坐标点/快照/录制轨迹/事件的悬空引用 */
         fun sanitizeReferences(flow: Flow) {
             val snapIds = flow.snapshots.map { it.id }.toSet()
             val pathIds = flow.recordedPaths.map { it.id }.toSet()
+            val eventIds = flow.events.map { it.id }.toSet()
             fun validPoint(ref: String): Boolean {
                 if (ref.isEmpty()) return false
                 val abs = PointRefs.parseAbs(ref)
@@ -495,10 +553,18 @@ data class Flow(
                     }
                     if (c.recPathId.isNotEmpty() && c.recPathId !in pathIds) c.recPathId = ""
                     if (c.snapId.isNotEmpty() && c.snapId !in snapIds) c.snapId = ""
+                    if (c.eventId.isNotEmpty() && c.eventId !in eventIds) c.eventId = ""
                     clean(c.body)
                 }
             }
             clean(flow.program)
+            for (ev in flow.events) {
+                for (item in ev.items) {
+                    if (item.kind == "snap" && item.snapId.isNotEmpty() && item.snapId !in snapIds) {
+                        item.snapId = ""
+                    }
+                }
+            }
             for (s in flow.snapshots) {
                 if (s.roiBound) {
                     if (!validPoint(s.roiA) || !validPoint(s.roiB)) {
@@ -563,7 +629,7 @@ object PointRefs {
         return s.rels.any { it.id == r.second }
     }
 
-    /** 显示名：只显示点名；空/悬空给占位 */
+    /** 显示名：绝对点显示点名；相对点显示「某快照.点名」 */
     fun displayName(flow: Flow, ref: String): String {
         if (ref.isEmpty()) return "未绑定"
         parseAbs(ref)?.let { id ->
@@ -574,7 +640,11 @@ object PointRefs {
         if (r != null) {
             val s = flow.snapshots.firstOrNull { it.id == r.first }
             val rp = s?.rels?.firstOrNull { it.id == r.second }
-            if (rp != null) return rp.name.takeIf { it.isNotBlank() } ?: "未命名点"
+            if (rp != null) {
+                val sn = s.name.takeIf { it.isNotBlank() } ?: s.id
+                val rn = rp.name.takeIf { it.isNotBlank() } ?: "未命名点"
+                return "$sn.$rn"
+            }
         }
         return "已删除坐标点"
     }
@@ -638,6 +708,11 @@ class FlowStore(private val ctx: Context) {
     private val flowFile: File = File(dir, "flow.json")
     private val savesDir: File = File(ctx.filesDir, "saves")
     private val funcsDir: File = File(ctx.filesDir, "funcs")
+    private val globalSnapDir: File = File(ctx.filesDir, "snapshots_global")
+    private val globalSnapImgDir: File = File(globalSnapDir, "img")
+    private val globalSnapCatalogFile: File = File(globalSnapDir, "catalog.json")
+    private val templatesDir: File = File(ctx.filesDir, "snap_templates")
+    private val templatesFile: File = File(templatesDir, "templates.json")
     private val prefs = ctx.getSharedPreferences("cf_store", Context.MODE_PRIVATE)
 
     data class SaveInfo(val key: String, val name: String, val components: Int, val cards: Int, val savedAt: Long)
@@ -871,9 +946,14 @@ class FlowStore(private val ctx: Context) {
             val img = File(tmp, "img").apply { mkdirs() }
             File(tmp, "flow.json").writeText(flow.toJson().toString(2), Charsets.UTF_8)
             for (s in flow.snapshots) {
-                if (s.file.isEmpty()) continue
-                val src = File(srcImgDir, s.file)
-                if (src.exists()) src.copyTo(File(img, s.file), overwrite = true)
+                val files = LinkedHashSet<String>()
+                if (s.file.isNotEmpty()) files.add(s.file)
+                if (s.maskFile.isNotEmpty()) files.add(s.maskFile)
+                files.addAll(s.extraFiles.filter { it.isNotEmpty() })
+                for (fn in files) {
+                    val src = File(srcImgDir, fn)
+                    if (src.exists()) src.copyTo(File(img, fn), overwrite = true)
+                }
             }
             bak.deleteRecursively()
             val hadOld = target.exists()
@@ -1230,4 +1310,281 @@ class FlowStore(private val ctx: Context) {
 
     fun loadSnapshotFrom(folder: File, file: String): Bitmap? =
         BitmapFactory.decodeFile(File(folder, file).absolutePath)
+
+    fun loadGlobalSnapshotBitmap(file: String): Bitmap? =
+        if (file.isBlank()) null else loadSnapshotFrom(globalSnapImgDir, file)
+
+    // ---------------- 跨脚本全局快照库（需显式导入到脚本/func 后方可使用） ----------------
+
+    fun listGlobalSnapshots(): List<GlobalSnapshotEntry> {
+        if (!globalSnapCatalogFile.exists()) return emptyList()
+        return try {
+            val arr = JSONArray(globalSnapCatalogFile.readText(Charsets.UTF_8))
+            val list = ArrayList<GlobalSnapshotEntry>(arr.length())
+            for (i in 0 until arr.length()) {
+                list.add(GlobalSnapshotEntry.fromJson(arr.getJSONObject(i)))
+            }
+            list.sortedByDescending { it.updatedAt }
+        } catch (_: Throwable) {
+            emptyList()
+        }
+    }
+
+    private fun writeGlobalSnapshots(entries: List<GlobalSnapshotEntry>) {
+        globalSnapDir.mkdirs()
+        globalSnapImgDir.mkdirs()
+        val arr = JSONArray()
+        entries.forEach { arr.put(it.toJson()) }
+        globalSnapCatalogFile.writeText(arr.toString(2), Charsets.UTF_8)
+    }
+
+    private fun copySnapAssets(
+        srcSnap: Snapshot,
+        srcDir: File,
+        dstDir: File,
+        filePrefix: String
+    ): Triple<String, String, MutableList<String>> {
+        dstDir.mkdirs()
+        fun copyOne(oldName: String, tag: String): String {
+            if (oldName.isBlank()) return ""
+            val src = File(srcDir, oldName)
+            if (!src.exists()) return ""
+            val newName = "${filePrefix}_${tag}_${System.nanoTime().toString(36)}.png"
+            src.copyTo(File(dstDir, newName), overwrite = true)
+            return newName
+        }
+        val main = copyOne(srcSnap.file, "main")
+        val mask = copyOne(srcSnap.maskFile, "mask")
+        val extras = mutableListOf<String>()
+        srcSnap.extraFiles.forEachIndexed { idx, f ->
+            val nf = copyOne(f, "ex$idx")
+            if (nf.isNotEmpty()) extras.add(nf)
+        }
+        return Triple(main, mask, extras)
+    }
+
+    /** 将本地快照写入（或更新）全局快照库；不会自动注入其它脚本或 func */
+    fun saveSnapshotToGlobal(
+        snap: Snapshot,
+        srcImgDir: File = imgDir,
+        preferredGlobalId: String = snap.globalId
+    ): GlobalSnapshotEntry {
+        val list = listGlobalSnapshots().toMutableList()
+        val existingIdx = if (preferredGlobalId.isNotBlank()) {
+            list.indexOfFirst { it.id == preferredGlobalId }
+        } else -1
+        val gid = if (existingIdx >= 0) preferredGlobalId else {
+            val used = list.map { it.id }.toSet()
+            var i = 1
+            while ("gs$i" in used) i++
+            "gs$i"
+        }
+        if (existingIdx >= 0) {
+            val old = list[existingIdx].snap
+            listOfNotNull(old.file.ifBlank { null }, old.maskFile.ifBlank { null }).forEach {
+                File(globalSnapImgDir, it).delete()
+            }
+            old.extraFiles.forEach { File(globalSnapImgDir, it).delete() }
+        }
+        val (mainFile, maskFile, extras) = copySnapAssets(snap, srcImgDir, globalSnapImgDir, "g_$gid")
+        val cloned = Snapshot.fromJson(snap.toJson()).apply {
+            id = gid
+            globalId = gid
+            file = mainFile.ifBlank { snap.file }
+            this.maskFile = maskFile
+            this.extraFiles = extras
+            // ROI 绑定跨脚本坐标点无法直接跨环境解析，保留固定查找框
+            roiBound = false
+            roiA = ""
+            roiB = ""
+        }
+        snap.globalId = gid
+        val entry = GlobalSnapshotEntry(id = gid, snap = cloned, updatedAt = System.currentTimeMillis())
+        if (existingIdx >= 0) list[existingIdx] = entry else list.add(0, entry)
+        writeGlobalSnapshots(list)
+        return entry
+    }
+
+    /** 显式将全局库中的快照导入当前脚本 / func（避免未经导入污染其它编程环境） */
+    fun importGlobalSnapshotIntoFlow(
+        globalId: String,
+        targetFlow: Flow,
+        targetImgDir: File = imgDir
+    ): Snapshot? {
+        val entry = listGlobalSnapshots().firstOrNull { it.id == globalId } ?: return null
+        val localId = nextSnapshotId(targetFlow)
+        val rawName = entry.snap.name.ifBlank { uniqueSnapshotName(targetFlow) }
+        val usedNames = targetFlow.snapshots.map { it.name }.toSet()
+        var uniqueNm = rawName
+        var idx = 1
+        while (uniqueNm in usedNames) {
+            uniqueNm = "$rawName($idx)"; idx++
+        }
+        val (mainFile, maskFile, extras) = copySnapAssets(entry.snap, globalSnapImgDir, targetImgDir, "imp_$localId")
+        val imported = Snapshot.fromJson(entry.snap.toJson()).apply {
+            id = localId
+            name = uniqueNm
+            this.globalId = entry.id
+            file = mainFile
+            this.maskFile = maskFile
+            this.extraFiles = extras
+            roiBound = false
+            roiA = ""
+            roiB = ""
+        }
+        targetFlow.snapshots.add(imported)
+        return imported
+    }
+
+    fun deleteGlobalSnapshot(globalId: String): Boolean {
+        val list = listGlobalSnapshots().toMutableList()
+        val removed = list.firstOrNull { it.id == globalId } ?: return false
+        list.removeAll { it.id == globalId }
+        val s = removed.snap
+        if (s.file.isNotBlank()) File(globalSnapImgDir, s.file).delete()
+        if (s.maskFile.isNotBlank()) File(globalSnapImgDir, s.maskFile).delete()
+        s.extraFiles.forEach { File(globalSnapImgDir, it).delete() }
+        writeGlobalSnapshots(list)
+        return true
+    }
+
+    fun batchUpdateGlobalThresholds(globalIds: Set<String>, newThreshold: Float): Int {
+        val clamped = newThreshold.coerceIn(0.5f, 1f)
+        val list = listGlobalSnapshots().toMutableList()
+        var cnt = 0
+        for (e in list) {
+            if (e.id in globalIds) {
+                e.snap.threshold = clamped
+                e.updatedAt = System.currentTimeMillis()
+                cnt++
+            }
+        }
+        if (cnt > 0) writeGlobalSnapshots(list)
+        return cnt
+    }
+
+    // ---------------- 快照模板（定死采样区间 + 比对查找区间 + 预设相对坐标点） ----------------
+
+    fun listSnapshotTemplates(): List<SnapshotTemplate> {
+        if (!templatesFile.exists()) return emptyList()
+        return try {
+            val arr = JSONArray(templatesFile.readText(Charsets.UTF_8))
+            val out = ArrayList<SnapshotTemplate>(arr.length())
+            for (i in 0 until arr.length()) {
+                out.add(SnapshotTemplate.fromJson(arr.getJSONObject(i)))
+            }
+            out.sortedByDescending { it.updatedAt }
+        } catch (_: Throwable) {
+            emptyList()
+        }
+    }
+
+    private fun writeSnapshotTemplates(list: List<SnapshotTemplate>) {
+        templatesDir.mkdirs()
+        val arr = JSONArray()
+        list.forEach { arr.put(it.toJson()) }
+        templatesFile.writeText(arr.toString(2), Charsets.UTF_8)
+    }
+
+    fun nextTemplateId(): String {
+        val used = listSnapshotTemplates().map { it.id }.toSet()
+        var i = 1
+        while ("tpl$i" in used) i++
+        return "tpl$i"
+    }
+
+    fun uniqueTemplateName(base: String = "模板"): String {
+        val clean = base.trim().ifEmpty { "模板" }
+        val used = listSnapshotTemplates().map { it.name }.toSet()
+        if (clean !in used) return clean
+        var i = 1
+        while ("$clean$i" in used) i++
+        return "$clean$i"
+    }
+
+    fun saveSnapshotTemplate(tpl: SnapshotTemplate): SnapshotTemplate {
+        val list = listSnapshotTemplates().toMutableList()
+        if (tpl.id.isBlank()) tpl.id = nextTemplateId()
+        if (tpl.name.isBlank()) tpl.name = uniqueTemplateName()
+        tpl.updatedAt = System.currentTimeMillis()
+        val idx = list.indexOfFirst { it.id == tpl.id }
+        if (idx >= 0) list[idx] = tpl else list.add(0, tpl)
+        writeSnapshotTemplates(list)
+        return tpl
+    }
+
+    fun createTemplateFromSnapshot(name: String, snap: Snapshot): SnapshotTemplate {
+        val tpl = SnapshotTemplate(
+            id = nextTemplateId(),
+            name = uniqueTemplateName(name),
+            tx = snap.tx.coerceIn(0f, 1f),
+            ty = snap.ty.coerceIn(0f, 1f),
+            tw = snap.tw.coerceIn(0.02f, 1f),
+            th = snap.th.coerceIn(0.02f, 1f),
+            rx = snap.rx.coerceIn(0f, 1f),
+            ry = snap.ry.coerceIn(0f, 1f),
+            rw = snap.rw.coerceIn(0.02f, 1f),
+            rh = snap.rh.coerceIn(0.02f, 1f),
+            threshold = snap.threshold.coerceIn(0.5f, 1f),
+            rels = snap.rels.map { it.copy() }.toMutableList()
+        )
+        return saveSnapshotTemplate(tpl)
+    }
+
+    fun deleteSnapshotTemplate(id: String): Boolean {
+        val list = listSnapshotTemplates().toMutableList()
+        val removed = list.removeAll { it.id == id }
+        if (removed) writeSnapshotTemplates(list)
+        return removed
+    }
+
+    // ---------------- 变量 / 事件 / 游标 命名助手 ----------------
+
+    fun nextVarId(flow: Flow): String {
+        val used = flow.variables.map { it.id }.toSet()
+        var i = 1
+        while ("v$i" in used) i++
+        return "v$i"
+    }
+
+    fun uniqueVarName(flow: Flow, base: String = "计数"): String {
+        val clean = base.trim().ifEmpty { "计数" }
+        val used = flow.variables.map { it.name }.toSet()
+        if (clean !in used) return clean
+        var i = 1
+        while ("$clean$i" in used) i++
+        return "$clean$i"
+    }
+
+    fun nextEventId(flow: Flow): String {
+        val used = flow.events.map { it.id }.toSet()
+        var i = 1
+        while ("ev$i" in used) i++
+        return "ev$i"
+    }
+
+    fun uniqueEventName(flow: Flow, base: String = "事件"): String {
+        val clean = base.trim().ifEmpty { "事件" }
+        val used = flow.events.map { it.name }.toSet()
+        if (clean !in used) return clean
+        var i = 1
+        while ("$clean$i" in used) i++
+        return "$clean$i"
+    }
+
+    fun uniqueCursorName(flow: Flow, base: String = "标签"): String {
+        val used = HashSet<String>()
+        fun scan(cards: List<Card>) {
+            for (c in cards) {
+                if (c.type == "cursor" && c.jumpLabel.isNotBlank()) used.add(c.jumpLabel)
+                scan(c.body)
+            }
+        }
+        scan(flow.program)
+        val clean = base.trim().ifEmpty { "标签" }
+        if (clean !in used) return clean
+        var i = 1
+        while ("$clean$i" in used) i++
+        return "$clean$i"
+    }
 }

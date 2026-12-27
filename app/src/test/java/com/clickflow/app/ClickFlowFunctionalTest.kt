@@ -1409,6 +1409,9 @@ class ClickFlowFunctionalTest {
         store.save(flow)
 
         val act = Robolectric.buildActivity(ProgrammingActivity::class.java).setup().get()
+        val tabOther = findViewByTag(act.window.decorView, "tab_other")
+        assertNotNull("Expected 其他 tab", tabOther)
+        tabOther!!.performClick()
         val delayChip = findViewByTag(act.window.decorView, "palette_chip_delay")
         assertNotNull(delayChip)
 
@@ -1613,6 +1616,318 @@ class ClickFlowFunctionalTest {
 
         assertTrue("Recorded path should be removed in deleteMode", flow.recordedPaths.isEmpty())
         assertEquals("", flow.program[1].recPathId)
+    }
+
+    @Test
+    fun `cross script global snapshot library isolates scripts until explicitly imported and supports batch threshold and templates`() {
+        val store = FlowStore(context())
+        // 1. 脚本A创建一个带完整裁剪框、检索区和瞄准点的快照，并写入跨脚本全局库
+        val bmp = Bitmap.createBitmap(40, 24, Bitmap.Config.ARGB_8888)
+        bmp.eraseColor(android.graphics.Color.BLUE)
+        val flowA = store.load()
+        val snapFileA = store.snapshotFile(store.imgDir, "sa1")
+        snapFileA.outputStream().use { bmp.compress(Bitmap.CompressFormat.PNG, 100, it) }
+        val snapA = Snapshot(
+            id = "sa1",
+            name = "领奖按钮",
+            file = snapFileA.name,
+            threshold = 0.88f,
+            rx = 0.1f, ry = 0.2f, rw = 0.5f, rh = 0.3f,
+            tx = 0.2f, ty = 0.25f, tw = 0.3f, th = 0.15f,
+            rels = mutableListOf(RelPoint("r1", "A", 12f, -4f))
+        )
+        flowA.snapshots.add(snapA)
+        store.save(flowA)
+
+        val gEntry = store.saveSnapshotToGlobal(snapA, store.imgDir)
+        assertNotNull(gEntry)
+        assertEquals(0.88f, gEntry!!.snap.threshold, 0.001f)
+        assertEquals(0.2f, gEntry.snap.tx, 0.001f)
+        assertEquals(1, gEntry.snap.rels.size)
+
+        // 2. 新建脚本B与func，默认环境均不可见脚本A的快照，避免污染
+        val infoB = store.createScript("脚本B")
+        store.switchToScript(infoB.id)
+        val flowB = store.load()
+        assertTrue("New script must start with zero snapshots", flowB.snapshots.isEmpty())
+
+        val fnInfo = store.createFunc("子流程X")!!
+        val fnFlow = store.loadFunc(fnInfo.id)!!
+        assertTrue("New func must start with zero snapshots", fnFlow.snapshots.isEmpty())
+
+        // 3. 批量修改全局快照阈值
+        val updatedCount = store.batchUpdateGlobalThresholds(setOf(gEntry.id), 0.92f)
+        assertEquals(1, updatedCount)
+        assertEquals(0.92f, store.listGlobalSnapshots().first { it.id == gEntry.id }.snap.threshold, 0.001f)
+
+        // 4. 显式导入到脚本B，完整复制裁剪框、检索区、瞄准点与图片文件
+        val imported = store.importGlobalSnapshotIntoFlow(gEntry.id, flowB, store.imgDir)
+        assertNotNull(imported)
+        assertEquals(1, flowB.snapshots.size)
+        assertEquals("领奖按钮", imported!!.name)
+        assertEquals(0.92f, imported.threshold, 0.001f)
+        assertEquals(0.2f, imported.tx, 0.001f)
+        assertEquals(0.1f, imported.rx, 0.001f)
+        assertEquals("A", imported.rels[0].name)
+        assertTrue(java.io.File(store.imgDir, imported.file).exists())
+
+        // 5. 快照模板保存与加载
+        val tpl = store.createTemplateFromSnapshot("标准横幅模板", imported)
+        assertNotNull(tpl)
+        val tpls = store.listSnapshotTemplates()
+        assertTrue(tpls.any { it.id == tpl!!.id && it.name == "标准横幅模板" && it.rels.size == 1 })
+    }
+
+    @Test
+    fun `point refs display relative points as snapshotDotPoint`() {
+        val flow = Flow(
+            snapshots = mutableListOf(
+                Snapshot(id = "s1", name = "登录框", rels = mutableListOf(RelPoint("r1", "确认", 5f, 5f)))
+            ),
+            points = mutableListOf(Point("p1", "返回", 0.1f, 0.1f))
+        )
+        assertEquals("登录框.确认", PointRefs.displayName(flow, PointRefs.rel("s1", "r1")))
+        assertEquals("返回", PointRefs.displayName(flow, PointRefs.abs("p1")))
+    }
+
+    @Test
+    fun `exprEval validates and evaluates variables runCounts and arithmetic`() {
+        val known = setOf("金币", "次数A")
+        assertTrue(ExprEval.validate("(金币 + 次数A.次数) * 2 - 1", known).ok)
+        assertTrue(ExprEval.validate("runs(次数A) % 3 + 1", known).ok)
+        assertFalse(ExprEval.validate("未知变量 + 1", known).ok)
+        assertFalse(ExprEval.validate("(金币 + )", known).ok)
+        assertFalse(ExprEval.validate("金币 + ", known).ok)
+
+        val vals = mapOf("金币" to 10.0, "次数A" to 3.0)
+        val runs = mapOf("次数A" to 4)
+        val r = ExprEval.eval("(金币 + 次数A.次数) * 2 - 1", vals, runs)
+        assertTrue(r.isSuccess)
+        assertEquals(27.0, r.getOrThrow(), 1e-6)
+
+        val divZero = ExprEval.eval("金币 / 0", vals, runs)
+        assertTrue(divZero.isFailure)
+    }
+
+    @Test
+    fun `eventDef AND OR NOT logic and cardRules branch goto and usage work properly`() {
+        val s1 = Snapshot(id = "s1", name = "弹窗", rels = mutableListOf(RelPoint("r1", "关闭", 0f, 0f)))
+        val s2 = Snapshot(id = "s2", name = "红点", rels = mutableListOf(RelPoint("r2", "点我", 0f, 0f)))
+        val evAnd = EventDef(
+            id = "e1",
+            name = "弹窗且无红点",
+            logic = "AND",
+            negate = false,
+            items = mutableListOf(
+                EventItem(kind = "snap", negate = false, snapId = "s1"),
+                EventItem(kind = "snap", negate = true, snapId = "s2"),
+                EventItem(kind = "var", negate = false, varCond = VarCond("步数", "runs", ">=", 2.0))
+            )
+        )
+        assertEquals(setOf("s1"), evAnd.guaranteedPositiveSnapIds())
+        assertEquals(setOf("s1", "s2"), evAnd.referencedSnapIds())
+
+        val hitTrue = ScriptLogic.evalEvent(evAnd, emptyMap(), mapOf("步数" to 2)) { sid, _ -> sid == "s1" }
+        assertTrue(hitTrue)
+        val hitFalse = ScriptLogic.evalEvent(evAnd, emptyMap(), mapOf("步数" to 2)) { sid, _ -> sid == "s1" || sid == "s2" }
+        assertFalse(hitFalse)
+
+        val evNot = evAnd.copy(negate = true)
+        assertEquals(emptySet<String>(), evNot.guaranteedPositiveSnapIds())
+        assertFalse(ScriptLogic.evalEvent(evNot, emptyMap(), mapOf("步数" to 2)) { sid, _ -> sid == "s1" })
+
+        // goto 分支链 & 作用域校验 & collectFlowUsage
+        val cIfGoto = Card(type = "ifGoto", condKind = "event", eventId = "e1", jumpLabel = "L1")
+        val cElifGoto = Card(type = "elifGoto", snapId = "s1", jumpLabel = "L2")
+        val cElseGoto = Card(type = "elseGoto", jumpLabel = "L3")
+        val cWhileClick = Card(type = "whileClick", snapId = "s1", ptA = PointRefs.rel("s1", "r1"))
+        val cDelayUntil = Card(type = "delayUntil", snapId = "s2", postClick = true, ptA = PointRefs.rel("s2", "r2"))
+        val flow = Flow(
+            snapshots = mutableListOf(s1, s2),
+            variables = mutableListOf(VarDef("v1", "步数", 0.0)),
+            events = mutableListOf(evAnd),
+            program = mutableListOf(
+                cIfGoto, cElifGoto, cElseGoto,
+                cWhileClick, cDelayUntil,
+                Card(type = "cursor", jumpLabel = "L1")
+            )
+        )
+        assertEquals(3, CardRules.chainEnd(flow.program, 0))
+        assertTrue(CardRules.outOfScopeRelSnapIds(flow, cWhileClick).isEmpty())
+        assertTrue(CardRules.outOfScopeRelSnapIds(flow, cDelayUntil).isEmpty())
+        val usage = CardRules.collectFlowUsage(flow)
+        assertTrue("s1" in usage.snapIds && "s2" in usage.snapIds)
+        assertTrue(("s1" to "r1") in usage.relKeys)
+        assertTrue(("s2" to "r2") in usage.relKeys)
+    }
+
+    @Test
+    fun `flowRunner executes variables expressions runCounts event conditions and goto cursor`() {
+        val svc = Robolectric.buildService(ClickFlowService::class.java).create().get()
+        val ev = EventDef(
+            id = "e_done",
+            name = "达到3次",
+            logic = "AND",
+            items = mutableListOf(
+                EventItem(kind = "var", varCond = VarCond("计数", "runs", ">=", 3.0))
+            )
+        )
+        val flow = Flow(
+            name = "变量与跳转测试",
+            variables = mutableListOf(
+                VarDef("v1", "计数", 0.0),
+                VarDef("v2", "结果", 0.0)
+            ),
+            events = mutableListOf(ev),
+            program = mutableListOf(
+                Card(type = "varSet", varName = "计数", varValue = 1.0),
+                Card(type = "cursor", jumpLabel = "LOOP"),
+                Card(type = "varStep", varName = "计数", varDelta = 2.0),
+                Card(
+                    type = "ifGoto",
+                    condKind = "event",
+                    eventId = "e_done",
+                    jumpLabel = "DONE"
+                ),
+                Card(type = "goto", jumpLabel = "LOOP"),
+                Card(type = "cursor", jumpLabel = "DONE"),
+                Card(type = "varExpr", varName = "结果", expr = "计数 * 10 + 计数.次数")
+            )
+        )
+        val runner = FlowRunner(svc, flow, FlowStore(context()), object : FlowRunner.Listener {
+            override fun onLog(line: String) {}
+            override fun onRunning(running: Boolean) {}
+            override fun onActive(compId: String?) {}
+        })
+        val (varValues, varRuns) = kotlinx.coroutines.runBlocking {
+            runner.runSyncForTest()
+        }
+        // varSet(+1 run=1, val=1), iter1 varStep(run=2, val=3) -> loop back, iter2 varStep(run=3, val=5) -> event(runs>=3) true -> DONE
+        // 结果 = 5 * 10 + 3 = 53
+        assertEquals(5.0, varValues["计数"] ?: -1.0, 1e-6)
+        assertEquals(3, varRuns["计数"] ?: -1)
+        assertEquals(53.0, varValues["结果"] ?: -1.0, 1e-6)
+    }
+
+    @Test
+    fun `programmingActivity renders 5 tabs flat func chips and new block types`() {
+        val store = FlowStore(context())
+        val fn = store.createFunc("平铺子流程")!!
+        val flow = Flow(
+            name = "新版积木",
+            snapshots = mutableListOf(
+                Snapshot(id = "s1", name = "按钮", rels = mutableListOf(RelPoint("r1", "A", 0f, 0f)))
+            ),
+            variables = mutableListOf(VarDef("v1", "次数", 0.0)),
+            events = mutableListOf(
+                EventDef(id = "e1", name = "组合事件", items = mutableListOf(EventItem(kind = "snap", snapId = "s1")))
+            ),
+            program = mutableListOf(
+                Card(type = "whileClick", snapId = "s1", ptA = PointRefs.rel("s1", "r1")),
+                Card(type = "delayUntil", snapId = "s1", postClick = true, ptA = PointRefs.rel("s1", "r1")),
+                Card(type = "varSet", varName = "次数", varValue = 1.0),
+                Card(type = "varStep", varName = "次数", varDelta = 1.0),
+                Card(type = "varExpr", varName = "次数", expr = "次数 + 次数.次数"),
+                Card(type = "cursor", jumpLabel = "起点"),
+                Card(type = "ifGoto", condKind = "event", eventId = "e1", jumpLabel = "起点"),
+                Card(type = "elseGoto", jumpLabel = "起点")
+            )
+        )
+        store.save(flow)
+
+        val act = Robolectric.buildActivity(ProgrammingActivity::class.java).setup().get()
+        assertNotNull(findViewByTag(act.window.decorView, "tab_ops"))
+        assertNotNull(findViewByTag(act.window.decorView, "tab_branch"))
+        assertNotNull(findViewByTag(act.window.decorView, "tab_loop"))
+        assertNotNull(findViewByTag(act.window.decorView, "tab_func"))
+        assertNotNull(findViewByTag(act.window.decorView, "tab_other"))
+
+        val allTexts = collectTexts(act.window.decorView)
+        assertTrue("Expected snapshot.point formatting 按钮.A", allTexts.any { it.contains("按钮.A") })
+        assertTrue("Expected cursor label 起点", allTexts.any { it.contains("起点") })
+        assertTrue("Expected event name 组合事件", allTexts.any { it.contains("组合事件") })
+
+        // 切到 func 页签，检查直接平铺了具体的 func 积木而不是只显示通用 func
+        findViewByTag(act.window.decorView, "tab_func")!!.performClick()
+        val flatFuncChip = findViewByTag(act.window.decorView, "palette_chip_func_${fn.id}")
+        assertNotNull("Expected flat func chip for ${fn.name}", flatFuncChip)
+    }
+
+    @Test
+    fun `runOptions overrides rounds and stop condition without mutating block configs`() {
+        val svc = Robolectric.setupService(ClickFlowService::class.java)
+        val loopCard = Card(
+            type = "while",
+            maxRounds = 0, // 无限循环 while 1
+            body = mutableListOf(Card(type = "varStep", varName = "轮数", varDelta = 1.0))
+        )
+        val flowLoop = Flow(
+            name = "无限循环测试",
+            variables = mutableListOf(VarDef("v1", "轮数", 0.0)),
+            program = mutableListOf(loopCard)
+        )
+        val runnerRounds = FlowRunner(
+            svc, flowLoop, FlowStore(context()),
+            object : FlowRunner.Listener {
+                override fun onLog(line: String) {}
+                override fun onRunning(running: Boolean) {}
+                override fun onActive(compId: String?) {}
+            },
+            runOptions = RunOptions(maxRounds = 4)
+        )
+        val (vals1, _) = kotlinx.coroutines.runBlocking { runnerRounds.runSyncForTest() }
+        assertEquals(4.0, vals1["轮数"] ?: -1.0, 1e-6)
+        assertEquals(0, loopCard.maxRounds) // 积木内部配置不被改动
+
+        val runnerStopCond = FlowRunner(
+            svc, flowLoop, FlowStore(context()),
+            object : FlowRunner.Listener {
+                override fun onLog(line: String) {}
+                override fun onRunning(running: Boolean) {}
+                override fun onActive(compId: String?) {}
+            },
+            runOptions = RunOptions(
+                stopCondKind = "var",
+                stopVarName = "轮数",
+                stopCmpOp = ">=",
+                stopCmpValue = 3.0
+            )
+        )
+        val (vals2, _) = kotlinx.coroutines.runBlocking { runnerStopCond.runSyncForTest() }
+        assertEquals(3.0, vals2["轮数"] ?: -1.0, 1e-6)
+
+        // 无外层 while 的顺序流：设置 maxRounds = 5 也会循环执行 5 轮
+        val flatFlow = Flow(
+            name = "顺序流多轮",
+            variables = mutableListOf(VarDef("v1", "累加", 0.0)),
+            program = mutableListOf(Card(type = "varStep", varName = "累加", varDelta = 2.0))
+        )
+        val runnerFlat = FlowRunner(
+            svc, flatFlow, FlowStore(context()),
+            object : FlowRunner.Listener {
+                override fun onLog(line: String) {}
+                override fun onRunning(running: Boolean) {}
+                override fun onActive(compId: String?) {}
+            },
+            runOptions = RunOptions(maxRounds = 5)
+        )
+        val (vals3, _) = kotlinx.coroutines.runBlocking { runnerFlat.runSyncForTest() }
+        assertEquals(10.0, vals3["累加"] ?: -1.0, 1e-6)
+    }
+
+    @Test
+    fun `mainActivity launches and playPauseView renders both states`() {
+        val act = Robolectric.buildActivity(MainActivity::class.java).setup().get()
+        assertNotNull(act.findViewById<View>(R.id.tvStatus))
+
+        val btn = BarUi.playPause(context(), 34)
+        btn.measure(
+            View.MeasureSpec.makeMeasureSpec(200, View.MeasureSpec.AT_MOST),
+            View.MeasureSpec.makeMeasureSpec(200, View.MeasureSpec.AT_MOST)
+        )
+        assertTrue(btn.measuredWidth > 0 && btn.measuredHeight > 0)
+        btn.setRunning(true)
+        btn.setRunning(false)
     }
 
     private fun countViewsByTag(root: View, tag: String): Int {

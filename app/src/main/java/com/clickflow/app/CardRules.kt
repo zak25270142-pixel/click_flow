@@ -8,9 +8,9 @@ package com.clickflow.app
  */
 object CardRules {
 
-    fun isBranchStarter(type: String): Boolean = type == "if" || type == "clickIf"
-    fun isBranchMiddle(type: String): Boolean = type == "elif" || type == "elseClickIf"
-    fun isBranchEnd(type: String): Boolean = type == "else" || type == "elseClick"
+    fun isBranchStarter(type: String): Boolean = type == "if" || type == "clickIf" || type == "ifGoto"
+    fun isBranchMiddle(type: String): Boolean = type == "elif" || type == "elseClickIf" || type == "elifGoto"
+    fun isBranchEnd(type: String): Boolean = type == "else" || type == "elseClick" || type == "elseGoto"
     fun isBranchHead(type: String): Boolean = isBranchStarter(type) || isBranchMiddle(type)
     fun isBranchTail(type: String): Boolean = isBranchMiddle(type) || isBranchEnd(type)
 
@@ -21,6 +21,8 @@ object CardRules {
         "elif", "else" -> "if"
         "elseClickIf" -> "clickIf"
         "elseClick" -> "tap"
+        "elifGoto" -> "ifGoto"
+        "elseGoto" -> "goto"
         else -> type
     }
 
@@ -29,6 +31,8 @@ object CardRules {
         "if" -> "elif"
         "clickIf" -> "elseClickIf"
         "tap" -> "elseClick"
+        "ifGoto" -> "elifGoto"
+        "goto" -> "elseGoto"
         else -> type
     }
 
@@ -172,11 +176,22 @@ object CardRules {
         return true
     }
 
+    private fun grantedSnapsForCondition(flow: Flow, card: Card, overrideSnapId: String? = null): Set<String> {
+        return when (card.condKind) {
+            "event" -> flow.events.firstOrNull { it.id == card.eventId }?.guaranteedPositiveSnapIds() ?: emptySet()
+            "var" -> emptySet()
+            else -> {
+                val sid = overrideSnapId ?: card.snapId
+                if (!card.notFound && sid.isNotBlank()) setOf(sid) else emptySet()
+            }
+        }
+    }
+
     /**
      * 计算 card 所处分支/循环前文已检测到的快照 ID 集合：
-     *  - 外层包含的 if / elif / while（需 notFound == false 且已绑定快照）
-     *  - 同一执行块及祖先块前文的 delayUntil（需 notFound == false 且已绑定快照）
-     *  - 若 card 本身是 clickIf / elseClickIf，额外包含其自身检测的 snapId
+     *  - 外层包含的 if / elif / while（需正面命中快照或事件）
+     *  - 同一执行块及祖先块前文的 delayUntil（需正面命中快照或事件）
+     *  - 若 card 本身是 clickIf / elseClickIf / whileClick / delayUntil(postClick)，额外包含其自身检测的快照
      */
     fun availableDetectedSnapIds(flow: Flow, card: Card, overrideSnapId: String? = null): Set<String> {
         val out = LinkedHashSet<String>()
@@ -185,22 +200,26 @@ object CardRules {
             for (c in list) {
                 if (c === card) {
                     out.addAll(local)
-                    val selfId = overrideSnapId ?: c.snapId
-                    if ((c.type == "clickIf" || c.type == "elseClickIf") && selfId.isNotBlank()) {
-                        out.add(selfId)
+                    when (c.type) {
+                        "clickIf", "elseClickIf" -> {
+                            val selfId = overrideSnapId ?: c.snapId
+                            if (selfId.isNotBlank()) out.add(selfId)
+                        }
+                        "whileClick", "delayUntil" -> {
+                            out.addAll(grantedSnapsForCondition(flow, c, overrideSnapId))
+                        }
                     }
                     return true
                 }
-                val childScope = if ((c.type == "if" || c.type == "elif" || c.type == "while") &&
-                    !c.notFound && c.snapId.isNotBlank()
-                ) {
-                    LinkedHashSet(local).apply { add(c.snapId) }
+                val childScope = if (c.type == "if" || c.type == "elif" || c.type == "while") {
+                    val g = grantedSnapsForCondition(flow, c)
+                    if (g.isNotEmpty()) LinkedHashSet(local).apply { addAll(g) } else local
                 } else {
                     local
                 }
                 if (scan(c.body, childScope)) return true
-                if (c.type == "delayUntil" && !c.notFound && c.snapId.isNotBlank()) {
-                    local.add(c.snapId)
+                if (c.type == "delayUntil") {
+                    local.addAll(grantedSnapsForCondition(flow, c))
                 }
             }
             return false
@@ -218,24 +237,23 @@ object CardRules {
                 val limit = insertIndex.coerceIn(0, list.size)
                 for (i in 0 until limit) {
                     val c = list[i]
-                    if (c.type == "delayUntil" && !c.notFound && c.snapId.isNotBlank()) {
-                        local.add(c.snapId)
+                    if (c.type == "delayUntil") {
+                        local.addAll(grantedSnapsForCondition(flow, c))
                     }
                 }
                 out.addAll(local)
                 return true
             }
             for (c in list) {
-                val childScope = if ((c.type == "if" || c.type == "elif" || c.type == "while") &&
-                    !c.notFound && c.snapId.isNotBlank()
-                ) {
-                    LinkedHashSet(local).apply { add(c.snapId) }
+                val childScope = if (c.type == "if" || c.type == "elif" || c.type == "while") {
+                    val g = grantedSnapsForCondition(flow, c)
+                    if (g.isNotEmpty()) LinkedHashSet(local).apply { addAll(g) } else local
                 } else {
                     local
                 }
                 if (scan(c.body, childScope)) return true
-                if (c.type == "delayUntil" && !c.notFound && c.snapId.isNotBlank()) {
-                    local.add(c.snapId)
+                if (c.type == "delayUntil") {
+                    local.addAll(grantedSnapsForCondition(flow, c))
                 }
             }
             return false
@@ -249,8 +267,11 @@ object CardRules {
         val refs = when (card.type) {
             "tap", "multiTap" -> listOf(card.ptA)
             "drag", "path" -> if (card.recPathId.isNotBlank()) emptyList() else card.effectiveDragPoints()
-            "clickIf", "elseClickIf" -> if (card.dragMode) listOf(card.ptA, card.ptB) else listOf(card.ptA)
-            "elseClick" -> if (card.dragMode) listOf(card.ptA, card.ptB) else listOf(card.ptA)
+            "clickIf", "elseClickIf", "elseClick", "whileClick" ->
+                if (card.dragMode) listOf(card.ptA, card.ptB) else listOf(card.ptA)
+            "delayUntil" ->
+                if (!card.postClick) emptyList()
+                else if (card.dragMode) listOf(card.ptA, card.ptB) else listOf(card.ptA)
             else -> emptyList()
         }
         if (refs.isEmpty()) return emptyList()
@@ -358,10 +379,78 @@ object CardRules {
                 jitter = defs.tapJitter,
                 blocking = defs.tapBlocking
             )
+            "whileClick" -> {
+                val snap = flow.snapshots.firstOrNull { it.rels.isNotEmpty() } ?: flow.snapshots.firstOrNull()
+                val relA = snap?.rels?.firstOrNull()?.let { PointRefs.rel(snap.id, it.id) }
+                    ?: scopedPts.firstOrNull()?.ref
+                    ?: absPts.firstOrNull()?.ref
+                    ?: ""
+                val relB = snap?.rels?.getOrNull(1)?.let { PointRefs.rel(snap.id, it.id) } ?: relA
+                Card(
+                    type = "whileClick",
+                    snapId = snap?.id ?: "",
+                    ptA = relA,
+                    ptB = relB,
+                    dragMode = false,
+                    dur = defs.tapDur,
+                    jitter = defs.tapJitter,
+                    blocking = defs.tapBlocking,
+                    maxRounds = defs.whileMaxRounds,
+                    maxTimeMs = defs.whileMaxTimeMs,
+                    intervalMs = defs.whileIntervalMs.coerceAtLeast(100)
+                )
+            }
+            "varSet" -> Card(
+                type = "varSet",
+                varName = flow.variables.firstOrNull()?.name ?: "",
+                varValue = 0.0
+            )
+            "varStep" -> Card(
+                type = "varStep",
+                varName = flow.variables.firstOrNull()?.name ?: "",
+                varDelta = 1.0
+            )
+            "varExpr" -> {
+                val vn = flow.variables.firstOrNull()?.name ?: ""
+                Card(
+                    type = "varExpr",
+                    varName = vn,
+                    expr = if (vn.isNotBlank()) "$vn + 1" else "0"
+                )
+            }
+            "cursor" -> Card(
+                type = "cursor",
+                jumpLabel = "标签1"
+            )
+            "goto" -> Card(
+                type = "goto",
+                jumpLabel = firstCursorLabel(flow)
+            )
+            "ifGoto", "elifGoto" -> Card(
+                type = type,
+                snapId = flow.snapshots.firstOrNull()?.id ?: "",
+                jumpLabel = firstCursorLabel(flow)
+            )
+            "elseGoto" -> Card(
+                type = "elseGoto",
+                jumpLabel = firstCursorLabel(flow)
+            )
             "break" -> Card(type = "break")
             "continue" -> Card(type = "continue")
             else -> Card(type = type)
         }
+    }
+
+    private fun firstCursorLabel(flow: Flow): String {
+        fun scan(cards: List<Card>): String? {
+            for (c in cards) {
+                if (c.type == "cursor" && c.jumpLabel.isNotBlank()) return c.jumpLabel
+                val sub = scan(c.body)
+                if (sub != null) return sub
+            }
+            return null
+        }
+        return scan(flow.program) ?: ""
     }
 
     data class DragPreviewEdge(val ptRefs: List<String>)
@@ -421,6 +510,17 @@ object CardRules {
                 }
             }
 
+            fun collectCond(c: Card) {
+                when (c.condKind) {
+                    "event" -> {
+                        val ev = curFlow.events.firstOrNull { it.id == c.eventId }
+                        if (ev != null) snapIds.addAll(ev.referencedSnapIds())
+                    }
+                    "var" -> Unit
+                    else -> if (c.snapId.isNotBlank()) snapIds.add(c.snapId)
+                }
+            }
+
             fun scanCards(list: List<Card>) {
                 for (c in list) {
                     when (c.type) {
@@ -434,8 +534,30 @@ object CardRules {
                                 addEdge(pts)
                             }
                         }
-                        "if", "elif", "while", "delayUntil" -> {
-                            if (c.snapId.isNotBlank()) snapIds.add(c.snapId)
+                        "if", "elif", "while", "ifGoto", "elifGoto" -> {
+                            collectCond(c)
+                        }
+                        "delayUntil" -> {
+                            collectCond(c)
+                            if (c.postClick) {
+                                if (c.dragMode) {
+                                    addRef(c.ptA)
+                                    addRef(c.ptB)
+                                    addEdge(listOf(c.ptA, c.ptB))
+                                } else {
+                                    addRef(c.ptA)
+                                }
+                            }
+                        }
+                        "whileClick" -> {
+                            collectCond(c)
+                            if (c.dragMode) {
+                                addRef(c.ptA)
+                                addRef(c.ptB)
+                                addEdge(listOf(c.ptA, c.ptB))
+                            } else {
+                                addRef(c.ptA)
+                            }
                         }
                         "clickIf", "elseClickIf" -> {
                             if (c.snapId.isNotBlank()) snapIds.add(c.snapId)

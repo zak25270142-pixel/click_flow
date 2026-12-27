@@ -231,6 +231,7 @@ class ClickFlowService : AccessibilityService() {
         if (Looper.myLooper() == Looper.getMainLooper()) run() else uiHandler.post(run)
     }
     private var edit: EditOverlay? = null
+    private var quickRun: QuickRunOverlay? = null
     /** 会话（= 已加载某脚本，含临时空档）：会话期持有画布窗 + 胶囊窗，关闭/卸载时一起销毁 */
     private var sessionActive = false
     private var canvasView: EditLayerView? = null
@@ -308,6 +309,8 @@ class ClickFlowService : AccessibilityService() {
         detachPreview()
         ownUiTokens.clear()
         closeSession()
+        quickRun?.dismiss()
+        quickRun = null
         edit = null
         grabber?.stop()
         notifyState()
@@ -510,11 +513,17 @@ class ClickFlowService : AccessibilityService() {
             }
             contentDescription = "收起或展开悬浮条"
         }
-        val toggle = BarUi.playPause(this, 28).apply {
-            layoutParams = LinearLayout.LayoutParams(px(28), px(28)).apply {
+        val toggle = BarUi.playPause(this, 34).apply {
+            layoutParams = LinearLayout.LayoutParams(px(34), px(34)).apply {
                 topMargin = px(2); bottomMargin = px(2)
             }
+            isLongClickable = true
             setOnClickListener { toggleRun() }
+            setOnLongClickListener {
+                performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS)
+                openQuickRunDialog()
+                true
+            }
         }
         toggleBtn = toggle
         val edit = BarUi.textItem(this, "编辑", hPadDp = 7, vPadDp = 6) { enterEdit() }
@@ -761,6 +770,8 @@ class ClickFlowService : AccessibilityService() {
      */
     private fun closeSession() {
         stopRunSilently()
+        quickRun?.dismiss()
+        quickRun = null
         eyeOpen = false
         detachPreview()
         edit?.onSessionClosed()
@@ -970,13 +981,40 @@ class ClickFlowService : AccessibilityService() {
             toast("正在编辑中，先点「完成」或「退出」")
             return
         }
+        startRunWith(flow, RunOptions())
+    }
+
+    private fun openQuickRunDialog() {
+        if (running) {
+            toast("正在运行中，短按暂停后再设置运行条件")
+            return
+        }
+        if (edit?.isShowing == true) {
+            toast("正在编辑中，先点「完成」或「退出」")
+            return
+        }
+        val flow = store.load()
+        if (flow.program.isEmpty()) {
+            toast("流程还是空的：先点「编辑」摆组件，再到编程页加卡片")
+            return
+        }
+        val w = wm ?: return
+        if (quickRun == null) quickRun = QuickRunOverlay(this, w)
+        quickRun!!.show(flow) { opts ->
+            startRunWith(flow, opts)
+        }
+    }
+
+    private fun startRunWith(flow: Flow, runOptions: RunOptions) {
+        if (running) return
         // 眼睛睁着时预览层随运行保留（标记像素由 maskedRects 从模板查找中剔除，不干扰识别）
         running = true
         setToggleIcon(true)
         previewView?.postInvalidate()
         notifyState()
         synchronized(logs) { logs.clear() }
-        logLine("▶ 开始运行：${flow.name}")
+        val suffix = if (runOptions.isDefault()) "" else "（${runOptions.describeSummary(flow)}）"
+        logLine("▶ 开始运行：${flow.name}$suffix")
         lateinit var r: FlowRunner
         r = FlowRunner(this, flow, store, object : FlowRunner.Listener {
             override fun onLog(line: String) {
@@ -993,7 +1031,7 @@ class ClickFlowService : AccessibilityService() {
                 notifyState()
             }
             override fun onActive(compId: String?) {}
-        })
+        }, runOptions)
         runner = r
         r.start()
     }

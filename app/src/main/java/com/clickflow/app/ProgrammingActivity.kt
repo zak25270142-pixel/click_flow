@@ -36,34 +36,34 @@ import java.util.Locale
  */
 class ProgrammingActivity : AppCompatActivity() {
 
-    private lateinit var store: FlowStore
-    private lateinit var flow: Flow
+    internal lateinit var store: FlowStore
+    internal lateinit var flow: Flow
     private var root: LinearLayout? = null
     private lateinit var scriptList: LinearLayout
     private var scriptScroll: ScrollView? = null
     private var currentTab = 0
     private var loadGen = 0
 
-    private val d by lazy { resources.displayMetrics.density }
-    private fun dp(v: Float): Int = (v * d + 0.5f).toInt()
+    internal val d by lazy { resources.displayMetrics.density }
+    internal fun dp(v: Float): Int = (v * d + 0.5f).toInt()
     private val slopPx by lazy { ViewConfiguration.get(this).scaledTouchSlop }
 
     private val colBg get() = getColor(R.color.cf_bg)
-    private val colSurface get() = getColor(R.color.cf_surface)
-    private val colSurfaceMuted get() = getColor(R.color.cf_surface_muted)
-    private val colText get() = getColor(R.color.cf_text)
-    private val colSub get() = getColor(R.color.cf_text_secondary)
-    private val colMuted get() = getColor(R.color.cf_text_muted)
-    private val colBorder get() = getColor(R.color.cf_divider)
+    internal val colSurface get() = getColor(R.color.cf_surface)
+    internal val colSurfaceMuted get() = getColor(R.color.cf_surface_muted)
+    internal val colText get() = getColor(R.color.cf_text)
+    internal val colSub get() = getColor(R.color.cf_text_secondary)
+    internal val colMuted get() = getColor(R.color.cf_text_muted)
+    internal val colBorder get() = getColor(R.color.cf_divider)
     private val colDividerSoft get() = getColor(R.color.cf_divider_soft)
     private val colOutlineStroke get() = getColor(R.color.cf_btn_outline_stroke)
-    private val colPrimary get() = getColor(R.color.cf_primary)
-    private val colPrimaryDark get() = getColor(R.color.cf_primary_dark)
-    private val colPrimarySoft get() = getColor(R.color.cf_primary_soft)
-    private val colPrimaryInk get() = getColor(R.color.cf_primary_ink)
-    private val colPrimaryBorder get() = getColor(R.color.cf_primary_border)
-    private val colPanel get() = getColor(R.color.cf_panel)
-    private val isDarkTheme get() = AppPrefs.isDark(this)
+    internal val colPrimary get() = getColor(R.color.cf_primary)
+    internal val colPrimaryDark get() = getColor(R.color.cf_primary_dark)
+    internal val colPrimarySoft get() = getColor(R.color.cf_primary_soft)
+    internal val colPrimaryInk get() = getColor(R.color.cf_primary_ink)
+    internal val colPrimaryBorder get() = getColor(R.color.cf_primary_border)
+    internal val colPanel get() = getColor(R.color.cf_panel)
+    internal val isDarkTheme get() = AppPrefs.isDark(this)
 
     private var editingFuncId: String? = null
     private val activeFuncId: String? get() = editingFuncId ?: store.editingFuncId
@@ -71,7 +71,7 @@ class ProgrammingActivity : AppCompatActivity() {
     companion object {
         const val EXTRA_FUNC_ID = "func_id"
 
-        // 经典高对比 Scratch 语义配色：while 紫 / delay 灰 / if-elif-else 橙 / func 玫红
+        // 经典高对比 Scratch 语义配色
         val COL_DELAY = 0xFF64748B.toInt()
         val COL_TAP = 0xFF3B82F6.toInt()
         val COL_DRAG = 0xFF059669.toInt()
@@ -81,6 +81,10 @@ class ProgrammingActivity : AppCompatActivity() {
         val COL_FUNC = 0xFFDB2777.toInt()
         val COL_BREAK = 0xFFDC2626.toInt()
         val COL_CONTINUE = 0xFF0284C7.toInt()
+        val COL_VAR = 0xFF0284C7.toInt()
+        val COL_EVENT = 0xFF6D28D9.toInt()
+        val COL_CURSOR = 0xFF0F766E.toInt()
+        val COL_GOTO = 0xFFD97706.toInt()
 
         const val DRAG_LABEL = "cfcard"
     }
@@ -107,13 +111,22 @@ class ProgrammingActivity : AppCompatActivity() {
         "elseClick" -> BlockTheme(COL_BRANCH, 0xFFC2410C.toInt(), 0xFF7C2D12.toInt(), "else click")
         "delayUntil" -> BlockTheme(COL_UNTIL, 0xFF115E59.toInt(), 0xFF115E59.toInt(), "delayUntil")
         "while" -> BlockTheme(COL_WHILE, 0xFF5B21B6.toInt(), 0xFF4C1D95.toInt(), "while")
+        "whileClick" -> BlockTheme(COL_WHILE, 0xFF5B21B6.toInt(), 0xFF4C1D95.toInt(), "while click")
         "multiTap" -> BlockTheme(COL_WHILE, 0xFF5B21B6.toInt(), 0xFF4C1D95.toInt(), "连点")
+        "varSet" -> BlockTheme(COL_VAR, 0xFF0369A1.toInt(), 0xFF075985.toInt(), "赋值")
+        "varStep" -> BlockTheme(COL_VAR, 0xFF0369A1.toInt(), 0xFF075985.toInt(), "计步")
+        "varExpr" -> BlockTheme(COL_VAR, 0xFF0369A1.toInt(), 0xFF075985.toInt(), "算式")
+        "cursor" -> BlockTheme(COL_CURSOR, 0xFF115E59.toInt(), 0xFF134E4A.toInt(), "游标")
+        "goto" -> BlockTheme(COL_GOTO, 0xFFB45309.toInt(), 0xFF78350F.toInt(), "goto", isCap = true)
+        "ifGoto" -> BlockTheme(COL_BRANCH, 0xFFC2410C.toInt(), 0xFF7C2D12.toInt(), "if goto")
+        "elifGoto" -> BlockTheme(COL_BRANCH, 0xFFC2410C.toInt(), 0xFF7C2D12.toInt(), "elif goto")
+        "elseGoto" -> BlockTheme(COL_BRANCH, 0xFFC2410C.toInt(), 0xFF7C2D12.toInt(), "else goto")
         "break" -> BlockTheme(COL_BREAK, 0xFF991B1B.toInt(), 0xFF991B1B.toInt(), "break", isCap = true)
         "continue" -> BlockTheme(COL_CONTINUE, 0xFF075985.toInt(), 0xFF075985.toInt(), "continue", isCap = true)
         else -> BlockTheme(COL_DELAY, 0xFF475569.toInt(), 0xFF1E293B.toInt(), type)
     }
 
-    private data class Sample(val type: String, val label: String)
+    private data class Sample(val type: String, val label: String, val funcId: String = "")
 
     private data class BlockRef(val list: MutableList<Card>, val index: Int)
 
@@ -126,7 +139,7 @@ class ProgrammingActivity : AppCompatActivity() {
 
     private var activeEditCard: Card? = null
     private var activeChainDropView: ScratchBranchChainLayout? = null
-    private var lastPaletteTapType: String = ""
+    private var lastPaletteTapKey: String = ""
     private var lastPaletteTapMs: Long = 0L
     private val dragScrollHandler = android.os.Handler(android.os.Looper.getMainLooper())
     private var autoScrollVel = 0
@@ -297,18 +310,18 @@ class ProgrammingActivity : AppCompatActivity() {
         }
     }
 
-    private fun save() {
+    internal fun save() {
         try {
             val fid = editingFuncId
             if (fid != null) store.saveFunc(fid, flow) else store.save(flow)
         } catch (_: Throwable) {}
     }
 
-    private fun toast(s: String) = Toast.makeText(this, s, Toast.LENGTH_SHORT).show()
+    internal fun toast(s: String) = Toast.makeText(this, s, Toast.LENGTH_SHORT).show()
 
     // ---------------- 样式工具 ----------------
 
-    private fun text(s: String, size: Float, color: Int, bold: Boolean = false): TextView =
+    internal fun text(s: String, size: Float, color: Int, bold: Boolean = false): TextView =
         TextView(this).apply {
             text = s
             textSize = size
@@ -317,7 +330,7 @@ class ProgrammingActivity : AppCompatActivity() {
             includeFontPadding = false
         }
 
-    private fun rounded(color: Int, radiusDp: Float, strokeColor: Int? = null, strokeDp: Float = 0f, dashDp: Float = 0f, gapDp: Float = 0f): GradientDrawable =
+    internal fun rounded(color: Int, radiusDp: Float, strokeColor: Int? = null, strokeDp: Float = 0f, dashDp: Float = 0f, gapDp: Float = 0f): GradientDrawable =
         GradientDrawable().apply {
             shape = GradientDrawable.RECTANGLE
             cornerRadius = dp(radiusDp).toFloat()
@@ -327,7 +340,7 @@ class ProgrammingActivity : AppCompatActivity() {
             }
         }
 
-    private fun roundedRipple(color: Int, radiusDp: Float, rippleColor: Int = 0x33FFFFFF, strokeColor: Int? = null, strokeDp: Float = 0f): android.graphics.drawable.RippleDrawable {
+    internal fun roundedRipple(color: Int, radiusDp: Float, rippleColor: Int = 0x33FFFFFF, strokeColor: Int? = null, strokeDp: Float = 0f): android.graphics.drawable.RippleDrawable {
         val base = rounded(color, radiusDp, strokeColor, strokeDp)
         val mask = rounded(Color.WHITE, radiusDp)
         return android.graphics.drawable.RippleDrawable(
@@ -353,13 +366,16 @@ class ProgrammingActivity : AppCompatActivity() {
         return if (lum > 0.6) 0xFF2A1D00.toInt() else Color.WHITE
     }
 
-    private fun blockColor(type: String): Int = when (type) {
+    internal fun blockColor(type: String): Int = when (type) {
         "delay" -> COL_DELAY
         "tap" -> COL_TAP
         "drag", "path" -> COL_DRAG
-        "if", "elif", "else", "clickIf", "elseClickIf", "elseClick" -> COL_BRANCH
+        "if", "elif", "else", "clickIf", "elseClickIf", "elseClick", "ifGoto", "elifGoto", "elseGoto" -> COL_BRANCH
         "delayUntil" -> COL_UNTIL
-        "while", "multiTap" -> COL_WHILE
+        "while", "whileClick", "multiTap" -> COL_WHILE
+        "varSet", "varStep", "varExpr" -> COL_VAR
+        "cursor" -> COL_CURSOR
+        "goto" -> COL_GOTO
         "func" -> COL_FUNC
         "break" -> COL_BREAK
         "continue" -> COL_CONTINUE
@@ -380,7 +396,7 @@ class ProgrammingActivity : AppCompatActivity() {
 
     // ---------------- 页面构建 ----------------
 
-    private fun rebuild(scrollToBottom: Boolean = false) {
+    internal fun rebuild(scrollToBottom: Boolean = false) {
         val oldScroll = scriptScroll?.scrollY ?: 0
         blockRefs.clear()
         listToPanel.clear()
@@ -422,17 +438,19 @@ class ProgrammingActivity : AppCompatActivity() {
             r.addView(fnBanner, margins(bottom = 8))
         }
 
-        // 分段式页签托盘
+        // 分段式页签托盘（操作 / 分支 / 循环 / func / 其他）
         val tabTray = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             background = rounded(colPanel, 12f, colBorder, 1f)
             setPadding(dp(4f), dp(4f), dp(4f), dp(4f))
         }
-        val tabs = listOf("基础", "分支", "循环", "func")
+        val tabs = listOf("操作", "分支", "循环", "func", "其他")
+        val tabTags = listOf("tab_ops", "tab_branch", "tab_loop", "tab_func", "tab_other")
         val rippleTint = if (isDarkTheme) 0x26FFFFFF else 0x1A0F172A
         for (i in tabs.indices) {
             val active = i == currentTab
-            val t = text(tabs[i], 14f, if (active) Color.WHITE else colSub, true).apply {
+            val t = text(tabs[i], 13f, if (active) Color.WHITE else colSub, true).apply {
+                tag = tabTags[i]
                 gravity = Gravity.CENTER
                 minHeight = dp(38f)
                 setPadding(0, dp(8f), 0, dp(8f))
@@ -446,12 +464,12 @@ class ProgrammingActivity : AppCompatActivity() {
                 }
             }
             tabTray.addView(t, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply {
-                if (i > 0) marginStart = dp(4f)
+                if (i > 0) marginStart = dp(2f)
             })
         }
         r.addView(tabTray, margins(bottom = 8))
 
-        // 样板区（顶部拖出即复制）
+        // 样板区（顶部拖出即复制，双击追加末尾）
         val paletteWrap = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             background = rounded(colSurface, 12f, colBorder, 1f)
@@ -527,9 +545,10 @@ class ProgrammingActivity : AppCompatActivity() {
 
     private fun sampleList(tab: Int): List<Sample> = when (tab) {
         0 -> listOf(
-            Sample("delay", "delay"),
             Sample("tap", "点击"),
-            Sample("drag", "拖动")
+            Sample("drag", "拖动"),
+            Sample("multiTap", "连点"),
+            Sample("whileClick", "while click")
         )
         1 -> listOf(
             Sample("if", "if"),
@@ -538,15 +557,31 @@ class ProgrammingActivity : AppCompatActivity() {
             Sample("clickIf", "click if"),
             Sample("elseClickIf", "else click if"),
             Sample("elseClick", "else click"),
-            Sample("delayUntil", "delayUntil")
+            Sample("ifGoto", "if goto"),
+            Sample("elifGoto", "elif goto"),
+            Sample("elseGoto", "else goto")
         )
         2 -> listOf(
             Sample("while", "while"),
-            Sample("multiTap", "连点"),
+            Sample("whileClick", "while click"),
+            Sample("delayUntil", "delayUntil"),
             Sample("break", "break"),
             Sample("continue", "continue")
         )
-        else -> listOf(Sample("func", "func"))
+        3 -> {
+            val curFn = activeFuncId
+            val avail = store.listFuncs().filter { curFn == null || !store.wouldCreateFuncCycle(curFn, it.id) }
+            if (avail.isEmpty()) listOf(Sample("func", "func"))
+            else avail.map { fn -> Sample("func", fn.name, funcId = fn.id) }
+        }
+        else -> listOf(
+            Sample("delay", "delay"),
+            Sample("varSet", "赋值"),
+            Sample("varStep", "计步"),
+            Sample("varExpr", "算式"),
+            Sample("cursor", "游标"),
+            Sample("goto", "goto")
+        )
     }
 
     private fun buildPalette(): View {
@@ -559,14 +594,16 @@ class ProgrammingActivity : AppCompatActivity() {
         }
         for (s in sampleList(currentTab)) {
             val th = blockTheme(s.type)
+            val chipTag = if (s.funcId.isNotEmpty()) "palette_chip_func_${s.funcId}" else "palette_chip_${s.type}"
+            val tapKey = "${s.type}:${s.funcId}"
             val chip = LinearLayout(this).apply {
-                tag = "palette_chip_${s.type}"
+                tag = chipTag
                 contentDescription = "${s.label}，拖动插入或双击追加到末尾"
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
                 val topPad = dp(7f + 3f)
                 val botPad = dp(7f + if (th.isCap) 0f else 4f)
-                setPadding(dp(14f), topPad, dp(14f), botPad)
+                setPadding(dp(13f), topPad, dp(13f), botPad)
                 background = ScratchStackDrawable(
                     dp = d,
                     fillColor = th.fill,
@@ -593,11 +630,11 @@ class ProgrammingActivity : AppCompatActivity() {
                         MotionEvent.ACTION_MOVE -> {
                             if (!dragging && Math.hypot((ev.rawX - startX).toDouble(), (ev.rawY - startY).toDouble()) > slopPx) {
                                 dragging = true
-                                lastPaletteTapType = ""
+                                lastPaletteTapKey = ""
                                 lastPaletteTapMs = 0L
                                 v.isPressed = false
                                 v.animate().scaleX(1f).scaleY(1f).setDuration(70L).start()
-                                startPaletteDrag(v, s.type)
+                                startPaletteDrag(v, s.type, s.funcId)
                             }
                             true
                         }
@@ -607,12 +644,12 @@ class ProgrammingActivity : AppCompatActivity() {
                             if (!dragging) {
                                 val now = android.os.SystemClock.uptimeMillis()
                                 val doubleTapTimeout = android.view.ViewConfiguration.getDoubleTapTimeout().toLong().coerceAtLeast(350L)
-                                if (lastPaletteTapType == s.type && now - lastPaletteTapMs in 0..doubleTapTimeout) {
-                                    lastPaletteTapType = ""
+                                if (lastPaletteTapKey == tapKey && now - lastPaletteTapMs in 0..doubleTapTimeout) {
+                                    lastPaletteTapKey = ""
                                     lastPaletteTapMs = 0L
-                                    quickAppendFromPalette(s.type)
+                                    quickAppendFromPalette(s.type, s.funcId)
                                 } else {
-                                    lastPaletteTapType = s.type
+                                    lastPaletteTapKey = tapKey
                                     lastPaletteTapMs = now
                                 }
                             }
@@ -638,6 +675,7 @@ class ProgrammingActivity : AppCompatActivity() {
             val fnBorder = if (isDarkTheme) 0xFF9D174D.toInt() else 0xFFF9A8D4.toInt()
             val fnInk = if (isDarkTheme) 0xFFF9A8D4.toInt() else 0xFF9D174D.toInt()
             val manageBtn = text("管理 / 新建 func（$fnCount）", 12.5f, fnInk, true).apply {
+                tag = "manage_func_btn"
                 gravity = Gravity.CENTER
                 minHeight = dp(38f)
                 setPadding(dp(12f), dp(8f), dp(12f), dp(8f))
@@ -647,6 +685,29 @@ class ProgrammingActivity : AppCompatActivity() {
             row.addView(manageBtn, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply {
                 marginStart = dp(10f)
             })
+        } else if (currentTab == 4) {
+            val varSoft = if (isDarkTheme) 0xFF1E293B.toInt() else 0xFFF0F9FF.toInt()
+            val varBrd = if (isDarkTheme) 0xFF0369A1.toInt() else 0xFF7DD3FC.toInt()
+            val varBtn = text("变量 (${flow.variables.size})", 12f, COL_VAR, true).apply {
+                tag = "manage_var_btn"
+                gravity = Gravity.CENTER
+                minHeight = dp(38f)
+                setPadding(dp(11f), dp(8f), dp(11f), dp(8f))
+                background = roundedRipple(varSoft, 10f, 0x220284C7, varBrd, 1.1f)
+                setOnClickListener { openVarManagerDialog() }
+            }
+            val evSoft = if (isDarkTheme) 0xFF2E1065.toInt() else 0xFFF5F3FF.toInt()
+            val evBrd = if (isDarkTheme) 0xFF7C3AED.toInt() else 0xFFC4B5FD.toInt()
+            val evBtn = text("事件 (${flow.events.size})", 12f, COL_EVENT, true).apply {
+                tag = "manage_event_btn"
+                gravity = Gravity.CENTER
+                minHeight = dp(38f)
+                setPadding(dp(11f), dp(8f), dp(11f), dp(8f))
+                background = roundedRipple(evSoft, 10f, 0x227C3AED, evBrd, 1.1f)
+                setOnClickListener { openEventManagerDialog() }
+            }
+            row.addView(varBtn, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { marginStart = dp(10f) })
+            row.addView(evBtn, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { marginStart = dp(6f) })
         }
         val sc = android.widget.HorizontalScrollView(this).apply {
             isHorizontalScrollBarEnabled = false
@@ -659,10 +720,9 @@ class ProgrammingActivity : AppCompatActivity() {
     }
 
     /** 双击样板积木即可快速追加到最外层脚本末尾；elif/else/else click if/else click 自动合并进末尾最近的分支链 */
-    private fun quickAppendFromPalette(type: String) {
+    private fun quickAppendFromPalette(type: String, presetFuncId: String = "") {
         val baseList = flow.program
         if (isBranchTail(type)) {
-            // 优先找列表末尾可挂载的分支链，自动合并成整体
             var insIdx = -1
             for (i in baseList.indices.reversed()) {
                 if (isBranchStarter(baseList[i].type)) {
@@ -679,7 +739,7 @@ class ProgrammingActivity : AppCompatActivity() {
             }
             if (insIdx >= 0) {
                 val allowed = CardRules.availableDetectedSnapIdsForList(flow, baseList, insIdx)
-                val card = defaultCard(type, allowed)
+                val card = defaultCard(type, allowed, presetFuncId)
                 if (insertOk(baseList, insIdx, card)) {
                     baseList.add(insIdx, card)
                     save()
@@ -687,12 +747,12 @@ class ProgrammingActivity : AppCompatActivity() {
                     return
                 }
             }
-            val msg = if (isBranchMiddle(type)) "没有可合并的 if / click if 分支" else "没有可挂载分支尾（或末尾已有 else / else click）"
+            val msg = if (isBranchMiddle(type)) "没有可合并的 if / click if / if goto 分支" else "没有可挂载分支尾（或末尾已有 else）"
             toast(msg)
             return
         }
         val allowed = CardRules.availableDetectedSnapIdsForList(flow, baseList, baseList.size)
-        val card = defaultCard(type, allowed)
+        val card = defaultCard(type, allowed, presetFuncId)
         if (!insertOk(baseList, baseList.size, card)) {
             toast("当前位置无法插入该积木")
             return
@@ -706,14 +766,18 @@ class ProgrammingActivity : AppCompatActivity() {
     private var startY = 0f
     private var dragging = false
 
-    private fun defaultCard(type: String, allowedSnapIds: Set<String> = emptySet()): Card {
+    private fun defaultCard(type: String, allowedSnapIds: Set<String> = emptySet(), presetFuncId: String = ""): Card {
         val c = CardRules.defaultCard(type, flow, this, allowedSnapIds)
         if (type == "func") {
-            val curFn = activeFuncId
-            val candidate = store.listFuncs().firstOrNull {
-                curFn == null || !store.wouldCreateFuncCycle(curFn, it.id)
+            if (presetFuncId.isNotBlank()) {
+                c.funcId = presetFuncId
+            } else {
+                val curFn = activeFuncId
+                val candidate = store.listFuncs().firstOrNull {
+                    curFn == null || !store.wouldCreateFuncCycle(curFn, it.id)
+                }
+                if (candidate != null) c.funcId = candidate.id
             }
-            if (candidate != null) c.funcId = candidate.id
         }
         return c
     }
@@ -1282,7 +1346,88 @@ class ProgrammingActivity : AppCompatActivity() {
                 mainRow.addView(text("delayUntil", 13.5f, Color.WHITE, true).apply {
                     setPadding(0, 0, dp(6f), 0)
                 })
-                mainRow.addView(reporterPill(primary, th.pillFg))
+                mainRow.addView(reporterPill(condDisplayText(card), th.pillFg))
+                if (card.postClick) {
+                    mainRow.addView(text(if (card.dragMode) "后拖动" else "后点击", 12.5f, Color.WHITE, true).apply {
+                        setPadding(dp(2f), 0, dp(5f), 0)
+                    })
+                    mainRow.addView(reporterPill(PointRefs.displayName(flow, card.ptA), th.pillFg))
+                    if (card.dragMode) {
+                        mainRow.addView(text("→", 12.5f, 0xEEFFFFFF.toInt(), true).apply {
+                            setPadding(0, 0, dp(5f), 0)
+                        })
+                        mainRow.addView(reporterPill(PointRefs.displayName(flow, card.ptB), th.pillFg))
+                    }
+                }
+            }
+            "whileClick" -> {
+                mainRow.addView(text("while", 13.5f, Color.WHITE, true).apply {
+                    setPadding(0, 0, dp(5f), 0)
+                })
+                mainRow.addView(reporterPill(condDisplayText(card), th.pillFg))
+                mainRow.addView(text(if (card.dragMode) "drag" else "click", 13f, Color.WHITE, true).apply {
+                    setPadding(dp(1f), 0, dp(5f), 0)
+                })
+                mainRow.addView(reporterPill(PointRefs.displayName(flow, card.ptA), th.pillFg))
+                if (card.dragMode) {
+                    mainRow.addView(text("→", 12.5f, 0xEEFFFFFF.toInt(), true).apply {
+                        setPadding(0, 0, dp(5f), 0)
+                    })
+                    mainRow.addView(reporterPill(PointRefs.displayName(flow, card.ptB), th.pillFg))
+                }
+            }
+            "varSet" -> {
+                mainRow.addView(text("赋值", 13.5f, Color.WHITE, true).apply {
+                    setPadding(0, 0, dp(5f), 0)
+                })
+                mainRow.addView(reporterPill(card.varName.ifBlank { "未选变量" }, th.pillFg))
+                mainRow.addView(text("=", 13f, 0xEEFFFFFF.toInt(), true).apply {
+                    setPadding(0, 0, dp(5f), 0)
+                })
+                mainRow.addView(reporterPill(ScriptLogic.formatNum(card.varValue), th.pillFg))
+            }
+            "varStep" -> {
+                mainRow.addView(text("计步", 13.5f, Color.WHITE, true).apply {
+                    setPadding(0, 0, dp(5f), 0)
+                })
+                mainRow.addView(reporterPill(card.varName.ifBlank { "未选变量" }, th.pillFg))
+                val signStr = if (card.varDelta >= 0) "+${ScriptLogic.formatNum(card.varDelta)}" else ScriptLogic.formatNum(card.varDelta)
+                mainRow.addView(reporterPill(signStr, th.pillFg))
+            }
+            "varExpr" -> {
+                mainRow.addView(text("算式", 13.5f, Color.WHITE, true).apply {
+                    setPadding(0, 0, dp(5f), 0)
+                })
+                mainRow.addView(reporterPill(card.varName.ifBlank { "未选变量" }, th.pillFg))
+                mainRow.addView(text("=", 13f, 0xEEFFFFFF.toInt(), true).apply {
+                    setPadding(0, 0, dp(5f), 0)
+                })
+                mainRow.addView(reporterPill(card.expr.ifBlank { "0" }, th.pillFg))
+            }
+            "cursor" -> {
+                mainRow.addView(text("游标", 13.5f, Color.WHITE, true).apply {
+                    setPadding(0, 0, dp(5f), 0)
+                })
+                mainRow.addView(reporterPill(card.jumpLabel.ifBlank { "未命名" }, th.pillFg))
+            }
+            "goto", "elseGoto" -> {
+                mainRow.addView(text(th.tag, 13.5f, Color.WHITE, true).apply {
+                    setPadding(0, 0, dp(5f), 0)
+                })
+                mainRow.addView(text("→", 12.5f, 0xEEFFFFFF.toInt(), true).apply {
+                    setPadding(0, 0, dp(5f), 0)
+                })
+                mainRow.addView(reporterPill(card.jumpLabel.ifBlank { "未选游标" }, th.pillFg))
+            }
+            "ifGoto", "elifGoto" -> {
+                mainRow.addView(text(th.tag, 13.5f, Color.WHITE, true).apply {
+                    setPadding(0, 0, dp(5f), 0)
+                })
+                mainRow.addView(reporterPill(condDisplayText(card), th.pillFg))
+                mainRow.addView(text("→", 12.5f, 0xEEFFFFFF.toInt(), true).apply {
+                    setPadding(0, 0, dp(5f), 0)
+                })
+                mainRow.addView(reporterPill(card.jumpLabel.ifBlank { "未选游标" }, th.pillFg))
             }
             "break" -> {
                 mainRow.addView(text("break", 13.5f, Color.WHITE, true))
@@ -1454,18 +1599,18 @@ class ProgrammingActivity : AppCompatActivity() {
         return panel
     }
 
-    private fun condText(c: Card): String {
-        if (c.snapId.isBlank()) return "未绑定快照"
-        val s = flow.snapshots.firstOrNull { it.id == c.snapId }
-        val nm = s?.name?.takeIf { it.isNotBlank() } ?: "已删除快照"
-        return (if (c.notFound) "未检测到 " else "检测到 ") + "「$nm」"
-    }
+    private fun condText(c: Card): String = condDisplayText(c)
 
-    private fun fmtMs(ms: Int): String = if (ms % 1000 == 0 && ms > 0) "${ms / 1000}s" else "${ms}ms"
+    internal fun fmtMs(ms: Int): String = if (ms % 1000 == 0 && ms > 0) "${ms / 1000}s" else "${ms}ms"
 
     private fun whileParts(c: Card): Pair<String, String> {
+        val hasBoundCond = when (c.condKind) {
+            "var" -> c.varName.isNotBlank()
+            "event" -> c.eventId.isNotBlank()
+            else -> c.snapId.isNotBlank()
+        }
         val cond = when {
-            c.snapId.isNotBlank() -> condText(c)
+            hasBoundCond -> condDisplayText(c)
             c.maxRounds > 0 || c.maxTimeMs > 0 -> "条件"
             else -> "1"
         }
@@ -1473,7 +1618,7 @@ class ProgrammingActivity : AppCompatActivity() {
         if (c.maxRounds > 0) meta.add("≤${c.maxRounds}轮")
         if (c.maxTimeMs > 0) meta.add("限时 ${fmtMs(c.maxTimeMs)}")
         if (c.intervalMs > 0) meta.add("间隔 ≥${fmtMs(c.intervalMs)}")
-        if (c.snapId.isNotBlank() && c.thresholdOverride > 0f) meta.add("阈值 ${f2(c.thresholdOverride)}")
+        if (c.condKind == "snap" && c.snapId.isNotBlank() && c.thresholdOverride > 0f) meta.add("阈值 ${f2(c.thresholdOverride)}")
         return cond to meta.joinToString(" · ")
     }
 
@@ -1552,16 +1697,31 @@ class ProgrammingActivity : AppCompatActivity() {
                 }
                 "「${PointRefs.displayName(flow, c.ptA)}」" to joinMeta(meta)
             }
-            "if", "elif" -> condText(c) to thresholdMeta(c)
+            "if", "elif" -> condText(c) to if (c.condKind == "snap") thresholdMeta(c) else ""
             "else" -> "否则" to ""
             "while" -> whileParts(c)
+            "whileClick" -> {
+                val meta = ArrayList<String>()
+                if (c.maxRounds > 0) meta.add("≤${c.maxRounds}轮")
+                if (c.maxTimeMs > 0) meta.add("限时 ${fmtMs(c.maxTimeMs)}")
+                if (c.intervalMs > 0) meta.add("间隔 ${fmtMs(c.intervalMs)}")
+                if (c.condKind == "snap" && c.thresholdOverride > 0f) meta.add("阈值 ${f2(c.thresholdOverride)}")
+                condText(c) to joinMeta(meta)
+            }
             "delayUntil" -> {
                 val meta = ArrayList<String>()
-                if (c.thresholdOverride > 0f) meta.add("阈值 ${f2(c.thresholdOverride)}")
+                if (c.condKind == "snap" && c.thresholdOverride > 0f) meta.add("阈值 ${f2(c.thresholdOverride)}")
                 if (c.maxTimeMs > 0) meta.add("超时 ${fmtMs(c.maxTimeMs)}")
                 if (c.intervalMs > 0) meta.add("间隔 ${fmtMs(c.intervalMs)}")
-                condText(c) to meta.joinToString(" · ")
+                if (c.postClick && !c.dragMode && !c.blocking) meta.add("不阻塞")
+                condText(c) to joinMeta(meta)
             }
+            "varSet" -> "${c.varName} = ${ScriptLogic.formatNum(c.varValue)}" to ""
+            "varStep" -> "${c.varName} += ${ScriptLogic.formatNum(c.varDelta)}" to ""
+            "varExpr" -> "${c.varName} = ${c.expr}" to ""
+            "cursor" -> "游标 ${c.jumpLabel}" to "供 goto 跳转定位"
+            "goto", "elseGoto" -> "→ ${c.jumpLabel}" to ""
+            "ifGoto", "elifGoto" -> "${condText(c)} → ${c.jumpLabel}" to if (c.condKind == "snap") thresholdMeta(c) else ""
             "break" -> "跳出循环" to ""
             "continue" -> "下一轮" to ""
             else -> c.type to ""
@@ -1882,9 +2042,9 @@ class ProgrammingActivity : AppCompatActivity() {
         }
     }
 
-    private fun startPaletteDrag(v: View, type: String) {
+    private fun startPaletteDrag(v: View, type: String, presetFuncId: String = "") {
         dragNew = true
-        dragCard = defaultCard(type)
+        dragCard = defaultCard(type, presetFuncId = presetFuncId)
         dragView = v
         dragSrcList = null
         dragSrcIdx = -1
@@ -1998,7 +2158,7 @@ class ProgrammingActivity : AppCompatActivity() {
         ins = ins.coerceIn(0, sim.size)
         val movingCards: List<Card> = if (isNew) {
             val allowed = CardRules.availableDetectedSnapIdsForList(flow, sim, ins)
-            listOf(defaultCard(dc.type, allowed))
+            listOf(defaultCard(dc.type, allowed, dc.funcId))
         } else {
             srcList!!.subList(srcIdx, srcIdx + count).toList()
         }
@@ -2102,7 +2262,7 @@ class ProgrammingActivity : AppCompatActivity() {
 
     // ---------------- 弹窗卡片（统一高对比风格 + 积木主题色条） ----------------
 
-    private fun styledCardDialog(title: String, accentColor: Int): Pair<androidx.appcompat.app.AlertDialog, LinearLayout> {
+    internal fun styledCardDialog(title: String, accentColor: Int): Pair<androidx.appcompat.app.AlertDialog, LinearLayout> {
         lateinit var dlg: androidx.appcompat.app.AlertDialog
         val card = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -2149,7 +2309,7 @@ class ProgrammingActivity : AppCompatActivity() {
         return dlg to card
     }
 
-    private fun dialogFooter(
+    internal fun dialogFooter(
         dlg: androidx.appcompat.app.AlertDialog,
         confirmText: String = "保存",
         confirmBg: Int = colPrimary,
@@ -2177,7 +2337,7 @@ class ProgrammingActivity : AppCompatActivity() {
         })
     }
 
-    private fun confirmDialog(
+    internal fun confirmDialog(
         title: String,
         message: String,
         accentColor: Int = colPrimary,
@@ -2204,7 +2364,7 @@ class ProgrammingActivity : AppCompatActivity() {
         dlg.show()
     }
 
-    private fun chooseItemDialog(title: String, accentColor: Int, items: List<String>, onPick: (Int) -> Unit) {
+    internal fun chooseItemDialog(title: String, accentColor: Int, items: List<String>, onPick: (Int) -> Unit) {
         val (dlg, card) = styledCardDialog(title, accentColor)
         val list = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -2244,7 +2404,7 @@ class ProgrammingActivity : AppCompatActivity() {
         dlg.show()
     }
 
-    private fun choosePoint(title: String, card: Card, onPick: (String) -> Unit) {
+    internal fun choosePoint(title: String, card: Card, onPick: (String) -> Unit) {
         val allowed = CardRules.availableDetectedSnapIds(flow, card)
         val opts = PointRefs.scopedPoints(flow, allowed)
         if (opts.isEmpty()) {
@@ -2259,14 +2419,14 @@ class ProgrammingActivity : AppCompatActivity() {
         chooseItemDialog(title, COL_TAP, opts.map { it.label }) { i -> onPick(opts[i].ref) }
     }
 
-    private fun chooseSnapshot(title: String, allowNone: Boolean, onPick: (String) -> Unit) {
+    internal fun chooseSnapshot(title: String, allowNone: Boolean, onPick: (String) -> Unit) {
         val list = ArrayList<Pair<String, String>>()
         if (allowNone) list.add("" to "未绑定快照")
         for (s in flow.snapshots) {
             list.add(s.id to ((s.name.takeIf { it.isNotBlank() } ?: s.id) + "（阈值 ${f2(s.threshold)}）"))
         }
         if (list.isEmpty()) {
-            toast("还没有快照，请回编辑层用「采样」创建")
+            toast("还没有快照，请回编辑层用「采样」创建或从全局库导入")
             return
         }
         chooseItemDialog(title, COL_BRANCH, list.map { it.second }) { i -> onPick(list[i].first) }
@@ -2280,7 +2440,7 @@ class ProgrammingActivity : AppCompatActivity() {
     }
 
     /** 构造高对比自定义表单对话框：validate 返回 false 则保持打开 */
-    private fun formDialog(title: String, accentColor: Int, box: LinearLayout, validate: () -> Boolean, onSaved: () -> Unit) {
+    internal fun formDialog(title: String, accentColor: Int, box: LinearLayout, validate: () -> Boolean, onSaved: () -> Unit) {
         val (dlg, card) = styledCardDialog(title, accentColor)
         val editing = activeEditCard
         dlg.setOnDismissListener { clearEditHighlight(editing) }
@@ -2299,7 +2459,7 @@ class ProgrammingActivity : AppCompatActivity() {
         dlg.show()
     }
 
-    private fun fieldRow(label: String, value: String, signed: Boolean = true, decimal: Boolean = false): Pair<LinearLayout, EditText> {
+    internal fun fieldRow(label: String, value: String, signed: Boolean = true, decimal: Boolean = false): Pair<LinearLayout, EditText> {
         val row = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         row.addView(text(label, 12f, colSub, true).apply { setPadding(dp(2f), dp(10f), 0, dp(4f)) })
         val et = EditText(this).apply {
@@ -2321,7 +2481,7 @@ class ProgrammingActivity : AppCompatActivity() {
         return row to et
     }
 
-    private fun pairRow(left: View, right: View): LinearLayout = LinearLayout(this).apply {
+    internal fun pairRow(left: View, right: View): LinearLayout = LinearLayout(this).apply {
         orientation = LinearLayout.HORIZONTAL
         addView(left, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
         addView(right, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply {
@@ -2329,7 +2489,7 @@ class ProgrammingActivity : AppCompatActivity() {
         })
     }
 
-    private fun formBox(): LinearLayout = LinearLayout(this).apply {
+    internal fun formBox(): LinearLayout = LinearLayout(this).apply {
         orientation = LinearLayout.VERTICAL
         setPadding(0, dp(6f), 0, 0)
     }
@@ -2357,11 +2517,18 @@ class ProgrammingActivity : AppCompatActivity() {
             "drag", "path" -> editDrag(card)
             "func" -> editFunc(card)
             "multiTap" -> editMultiTap(card)
+            "whileClick" -> editWhileClick(card)
             "clickIf", "elseClickIf" -> editClickIf(card)
             "elseClick" -> editElseClick(card)
             "if", "elif" -> editBranch(card)
             "while" -> editWhile(card)
-            "delayUntil" -> editDelayUntil(card)
+            "delayUntil" -> editDelayUntilWithPostClick(card)
+            "varSet" -> editVarSet(card)
+            "varStep" -> editVarStep(card)
+            "varExpr" -> editVarExpr(card)
+            "cursor" -> editCursor(card)
+            "goto", "elseGoto" -> editGoto(card)
+            "ifGoto", "elifGoto" -> editIfGoto(card)
             "else" -> {}
             "break", "continue" -> {}
             else -> {}
@@ -2730,16 +2897,17 @@ class ProgrammingActivity : AppCompatActivity() {
         dlg.show()
     }
 
-    private fun choosePointForSnap(title: String, preferSnapId: String, card: Card, onPick: (String) -> Unit) {
+    internal fun choosePointForSnap(title: String, preferSnapId: String, card: Card, onPick: (String) -> Unit) {
         val allowed = CardRules.availableDetectedSnapIds(flow, card, overrideSnapId = preferSnapId)
         val snap = flow.snapshots.firstOrNull { it.id == preferSnapId }
         val opts = ArrayList<PointRefs.Option>()
         val usedRefs = HashSet<String>()
         if (snap != null) {
+            val sName = snap.name.takeIf { it.isNotBlank() } ?: snap.id
             for (rp in snap.rels) {
                 val ref = PointRefs.rel(snap.id, rp.id)
                 val nm = rp.name.takeIf { it.isNotBlank() } ?: rp.id
-                opts.add(PointRefs.Option(ref, "「$nm」（本快照瞄准点）"))
+                opts.add(PointRefs.Option(ref, "「$sName.$nm」（本快照瞄准点）"))
                 usedRefs.add(ref)
             }
         }
@@ -2992,8 +3160,7 @@ class ProgrammingActivity : AppCompatActivity() {
         }
     }
 
-    /** 编辑器中切换 if↔elif / clickIf↔elseClickIf / click↔elseClick 后，自动判断是否可无缝并入上方分支链 */
-    private fun applySwitchedBranchAttachState(card: Card) {
+    internal fun applySwitchedBranchAttachState(card: Card) {
         val ref = blockRefs[card] ?: return
         val list = ref.list
         val idx = list.indexOfFirst { it === card }
@@ -3174,7 +3341,7 @@ class ProgrammingActivity : AppCompatActivity() {
         }
     }
 
-    private fun selectRow(label: String, onTap: () -> Unit): TextView {
+    internal fun selectRow(label: String, onTap: () -> Unit): TextView {
         val ripple = if (isDarkTheme) 0x2660A5FA else 0x221D4ED8
         return text(label, 13.5f, colPrimaryInk, true).apply {
             setPadding(dp(12f), dp(11f), dp(12f), dp(11f))
@@ -3183,7 +3350,7 @@ class ProgrammingActivity : AppCompatActivity() {
         }
     }
 
-    private fun switchCard(label: String, checked: Boolean, onChange: ((Boolean) -> Unit)? = null): Switch =
+    internal fun switchCard(label: String, checked: Boolean, onChange: ((Boolean) -> Unit)? = null): Switch =
         Switch(this).apply {
             text = label
             textSize = 13f
@@ -3591,40 +3758,14 @@ class ProgrammingActivity : AppCompatActivity() {
             box.addView(typeTray, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = dp(6f) })
             refreshTypeTray()
         }
-        var sel = card.snapId
-        var nf = card.notFound
-        val snapBtn = selectRow("") { }
-        fun snapLabel(): String {
-            if (sel.isBlank()) return "快照：未绑定快照  ›"
-            val s = flow.snapshots.firstOrNull { it.id == sel }
-            return "快照：" + (s?.name?.takeIf { it.isNotBlank() } ?: "已删除快照") + "  ›"
-        }
-        snapBtn.text = snapLabel()
-        snapBtn.setOnClickListener {
-            chooseSnapshot("选择要比较的快照", allowNone = true) { id ->
-                sel = id
-                snapBtn.text = snapLabel()
-            }
-        }
-        box.addView(snapBtn, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(6f) })
-        val sw = switchCard("未检测到（关 = 检测到）", nf) { nf = it }
-        box.addView(sw, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(10f) })
-        val (r1, thrEt) = fieldRow("阈值覆盖（0.50~1.00，0=用默认）", if (card.thresholdOverride > 0f) f2(card.thresholdOverride) else "0", decimal = true)
-        box.addView(r1)
+        val cond = CondEditState.from(card)
+        val validateCond = buildConditionSection(box, COL_BRANCH, cond, allowNoneSnap = true)
         formDialog("${card.type} 条件", COL_BRANCH, box, {
-            val thRaw = thrEt.text.toString().trim()
-            val th = if (thRaw.isEmpty()) 0f else thRaw.toFloatOrNull()
-            when {
-                sel.isNotBlank() && flow.snapshots.none { it.id == sel } -> { toast("快照不存在"); false }
-                th == null || (th != 0f && (th < 0.5f || th > 1f)) -> { toast("阈值覆盖要在 0.50~1.00 之间（或 0 用默认）"); false }
-                else -> true
-            }
+            validateCond()
         }) {
             val changedType = card.type != selType
             card.type = selType
-            card.snapId = sel
-            card.notFound = nf
-            card.thresholdOverride = (thrEt.text.toString().trim().toFloatOrNull() ?: 0f)
+            cond.applyTo(card)
             if (changedType) applySwitchedBranchAttachState(card)
             save(); rebuild()
         }
@@ -3632,48 +3773,26 @@ class ProgrammingActivity : AppCompatActivity() {
 
     private fun editWhile(card: Card) {
         val box = formBox()
-        var sel = card.snapId
-        var nf = card.notFound
-        val snapBtn = selectRow("") { }
-        fun snapLabel(): String {
-            if (sel.isBlank()) return "快照条件：不绑定  ›"
-            val s = flow.snapshots.firstOrNull { it.id == sel }
-            return "快照条件：" + (s?.name?.takeIf { it.isNotBlank() } ?: "已删除快照") + "  ›"
-        }
-        snapBtn.text = snapLabel()
-        snapBtn.setOnClickListener {
-            chooseSnapshot("选择 while 快照条件", allowNone = true) { id ->
-                sel = id
-                snapBtn.text = snapLabel()
-            }
-        }
-        box.addView(snapBtn, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(6f) })
-        val sw = switchCard("未检测到（关 = 检测到）", nf) { nf = it }
-        box.addView(sw, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(10f) })
-        val (r0, thrEt) = fieldRow("阈值覆盖 (0=默认)", if (card.thresholdOverride > 0f) f2(card.thresholdOverride) else "0", decimal = true)
+        val cond = CondEditState.from(card)
+        val validateCond = buildConditionSection(box, COL_WHILE, cond, allowNoneSnap = true)
         val (r1, roundsEt) = fieldRow("次数上限 (0=不限)", card.maxRounds.toString())
         val (r2, timeEt) = fieldRow("时间上限 ms (0=不限)", card.maxTimeMs.toString())
         val (r3, ivEt) = fieldRow("每轮间隔 ms (0=不等)", card.intervalMs.toString())
-        box.addView(pairRow(r0, r1))
-        box.addView(pairRow(r2, r3))
+        box.addView(pairRow(r1, r2))
+        box.addView(r3)
         formDialog("while 设置", COL_WHILE, box, {
-            val thRaw = thrEt.text.toString().trim()
+            if (!validateCond()) return@formDialog false
             val roundsRaw = roundsEt.text.toString().trim()
             val timeRaw = timeEt.text.toString().trim()
             val ivRaw = ivEt.text.toString().trim()
-            val th = if (thRaw.isEmpty()) 0f else thRaw.toFloatOrNull()
             val rounds = if (roundsRaw.isEmpty()) 0 else roundsRaw.toIntOrNull()
             val time = if (timeRaw.isEmpty()) 0 else timeRaw.toIntOrNull()
             val iv = if (ivRaw.isEmpty()) 0 else ivRaw.toIntOrNull()
-            when {
-                th == null || (th != 0f && (th < 0.5f || th > 1f)) -> { toast("阈值覆盖要在 0.50~1.00 之间（或 0 用默认）"); false }
-                rounds == null || time == null || iv == null || rounds < 0 || time < 0 || iv < 0 -> { toast("次数/时间/间隔请输入 ≥0 的整数"); false }
-                else -> true
-            }
+            if (rounds == null || time == null || iv == null || rounds < 0 || time < 0 || iv < 0) {
+                toast("次数/时间/间隔请输入 ≥0 的整数"); false
+            } else true
         }) {
-            card.snapId = sel
-            card.notFound = nf
-            card.thresholdOverride = (thrEt.text.toString().trim().toFloatOrNull() ?: 0f)
+            cond.applyTo(card)
             card.maxRounds = (roundsEt.text.toString().trim().toIntOrNull() ?: 0).coerceAtLeast(0)
             card.maxTimeMs = (timeEt.text.toString().trim().toIntOrNull() ?: 0).coerceAtLeast(0)
             card.intervalMs = (ivEt.text.toString().trim().toIntOrNull() ?: 0).coerceAtLeast(0)
@@ -3681,53 +3800,5 @@ class ProgrammingActivity : AppCompatActivity() {
         }
     }
 
-    private fun editDelayUntil(card: Card) {
-        val box = formBox()
-        var sel = card.snapId
-        var nf = card.notFound
-        val snapBtn = selectRow("") { }
-        fun snapLabel(): String {
-            if (sel.isBlank()) return "等待条件：未选择快照  ›"
-            val s = flow.snapshots.firstOrNull { it.id == sel }
-            return "等待条件：" + (s?.name?.takeIf { it.isNotBlank() } ?: "已删除快照") + "  ›"
-        }
-        snapBtn.text = snapLabel()
-        snapBtn.setOnClickListener {
-            chooseSnapshot("选择等待条件的快照", allowNone = false) { id ->
-                sel = id
-                snapBtn.text = snapLabel()
-            }
-        }
-        box.addView(snapBtn, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(6f) })
-        val sw = switchCard("未检测到（关 = 检测到）", nf) { nf = it }
-        box.addView(sw, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(10f) })
-        val (r0, thrEt) = fieldRow("阈值覆盖 (0=默认)", if (card.thresholdOverride > 0f) f2(card.thresholdOverride) else "0", decimal = true)
-        val (r1, timeEt) = fieldRow("最多等待 ms (0=一直等)", card.maxTimeMs.toString())
-        val (r2, ivEt) = fieldRow("轮询间隔 ms (0=100)", card.intervalMs.toString())
-        box.addView(r0)
-        box.addView(pairRow(r1, r2))
-        formDialog("delayUntil 设置", COL_UNTIL, box, {
-            val thRaw = thrEt.text.toString().trim()
-            val timeRaw = timeEt.text.toString().trim()
-            val ivRaw = ivEt.text.toString().trim()
-            val th = if (thRaw.isEmpty()) 0f else thRaw.toFloatOrNull()
-            val time = if (timeRaw.isEmpty()) 0 else timeRaw.toIntOrNull()
-            val iv = if (ivRaw.isEmpty()) 0 else ivRaw.toIntOrNull()
-            when {
-                sel.isBlank() -> { toast("请先选择等待条件的快照"); false }
-                th == null || (th != 0f && (th < 0.5f || th > 1f)) -> { toast("阈值覆盖要在 0.50~1.00 之间（或 0 用默认）"); false }
-                time == null || iv == null || time < 0 || iv < 0 -> { toast("时间/间隔请输入 ≥0 的整数"); false }
-                else -> true
-            }
-        }) {
-            card.snapId = sel
-            card.notFound = nf
-            card.thresholdOverride = (thrEt.text.toString().trim().toFloatOrNull() ?: 0f)
-            card.maxTimeMs = (timeEt.text.toString().trim().toIntOrNull() ?: 0).coerceAtLeast(0)
-            card.intervalMs = (ivEt.text.toString().trim().toIntOrNull() ?: 0).coerceAtLeast(0)
-            save(); rebuild()
-        }
-    }
-
-    private fun f2(v: Float) = String.format(Locale.US, "%.2f", v)
+    internal fun f2(v: Float) = String.format(Locale.US, "%.2f", v)
 }
