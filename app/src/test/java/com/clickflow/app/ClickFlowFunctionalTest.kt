@@ -1930,6 +1930,56 @@ class ClickFlowFunctionalTest {
         btn.setRunning(false)
     }
 
+    @Test
+    fun `nested goto skips pre-cursor cards and expr rename respects word boundaries`() {
+        // 1. 嵌套游标跳转：跳入 while 内层 cursor 时不应执行游标前面的卡片
+        val svc = Robolectric.setupService(ClickFlowService::class.java)
+        val flow = Flow(
+            name = "嵌套游标跳转",
+            variables = mutableListOf(VarDef("v1", "标记", 0.0)),
+            program = mutableListOf(
+                Card(type = "varSet", varName = "标记", varValue = 0.0),
+                Card(type = "goto", jumpLabel = "内层点"),
+                Card(type = "varStep", varName = "标记", varDelta = 100.0), // 应被跳过
+                Card(
+                    type = "while",
+                    maxRounds = 1,
+                    body = mutableListOf(
+                        Card(type = "varStep", varName = "标记", varDelta = 50.0), // 游标之前：应被跳过
+                        Card(type = "cursor", jumpLabel = "内层点"),
+                        Card(type = "varStep", varName = "标记", varDelta = 7.0)   // 游标之后：应执行
+                    )
+                )
+            )
+        )
+        val runner = FlowRunner(svc, flow, FlowStore(context()), object : FlowRunner.Listener {
+            override fun onLog(line: String) {}
+            override fun onRunning(running: Boolean) {}
+            override fun onActive(compId: String?) {}
+        })
+        val (vals, _) = kotlinx.coroutines.runBlocking { runner.runSyncForTest() }
+        assertEquals(7.0, vals["标记"] ?: -1.0, 1e-6)
+
+        // 2. 变量重命名整词替换不误伤前缀相同变量
+        val updated = ExprEval.replaceVarName("计数 + 计数2 * 计数.次数 + runs(计数)", "计数", "新值")
+        assertEquals("新值 + 计数2 * 新值.次数 + runs(新值)", updated)
+
+        // 3. 全局快照源文件缺失时不破坏已有条目、导入返回 null
+        val store = FlowStore(context())
+        val goodSnap = Snapshot(id = "s1", name = "好图", file = "good.png")
+        store.imgDir.mkdirs()
+        java.io.File(store.imgDir, "good.png").writeBytes(byteArrayOf(1, 2, 3, 4))
+        val saved = store.saveSnapshotToGlobal(goodSnap, store.imgDir)
+        val brokenUpdate = Snapshot(id = "s1", name = "坏图", file = "missing.png", globalId = saved.id)
+        val after = store.saveSnapshotToGlobal(brokenUpdate, store.imgDir, preferredGlobalId = saved.id)
+        assertEquals(saved.snap.file, after.snap.file)
+        assertTrue(java.io.File(context().filesDir, "snapshots_global/img/${after.snap.file}").exists())
+
+        java.io.File(context().filesDir, "snapshots_global/img/${after.snap.file}").delete()
+        val importedNull = store.importGlobalSnapshotIntoFlow(saved.id, Flow(), store.imgDir)
+        assertNull(importedNull)
+    }
+
     private fun countViewsByTag(root: View, tag: String): Int {
         var count = 0
         val stack = ArrayDeque<View>()

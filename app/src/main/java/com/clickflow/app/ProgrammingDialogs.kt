@@ -785,9 +785,17 @@ internal fun ProgrammingActivity.editCursor(card: Card) {
     }
     formDialog("游标标记设置", ProgrammingActivity.COL_CURSOR, box, {
         val nm = et.text.toString().trim()
+        fun hasDuplicateCursor(cards: List<Card>): Boolean {
+            for (c in cards) {
+                if (c !== card && c.type == "cursor" && c.jumpLabel == nm) return true
+                if (c.body.isNotEmpty() && hasDuplicateCursor(c.body)) return true
+            }
+            return false
+        }
         when {
             nm.isEmpty() -> { toast("游标名称不能为空"); false }
             nm.length > 24 -> { toast("游标名称最多 24 字"); false }
+            hasDuplicateCursor(flow.program) -> { toast("已有同名游标「$nm」，请换一个名称"); false }
             else -> true
         }
     }) {
@@ -1106,6 +1114,9 @@ internal fun ProgrammingActivity.promptVarDialog(existing: VarDef?, onDone: (Var
                 fun renameRefs(cards: List<Card>) {
                     for (c in cards) {
                         if (c.varName == oldName) c.varName = nm
+                        if (c.type == "varExpr" && c.expr.isNotBlank()) {
+                            c.expr = ExprEval.replaceVarName(c.expr, oldName, nm)
+                        }
                         if (c.body.isNotEmpty()) renameRefs(c.body)
                     }
                 }
@@ -1154,7 +1165,22 @@ internal fun ProgrammingActivity.openVarManagerDialog(onChanged: (() -> Unit)? =
                 setPadding(dp(10f), dp(7f), dp(10f), dp(7f))
                 background = roundedRipple(colSurface, 8f, 0x1ADC2626, colBorder, 1f)
                 setOnClickListener {
+                    val deletedName = v.name
                     flow.variables.removeAll { it.id == v.id }
+                    fun clearVarRefs(cards: List<Card>) {
+                        for (c in cards) {
+                            if (c.varName == deletedName) c.varName = ""
+                            if (c.body.isNotEmpty()) clearVarRefs(c.body)
+                        }
+                    }
+                    clearVarRefs(flow.program)
+                    flow.events.forEach { ev ->
+                        ev.items.forEach {
+                            if (it.kind == "var" && it.varCond.varName == deletedName) {
+                                it.varCond.varName = ""
+                            }
+                        }
+                    }
                     save(); rebuild(); renderVars(); onChanged?.invoke()
                 }
             })

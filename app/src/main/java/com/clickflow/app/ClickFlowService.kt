@@ -999,8 +999,11 @@ class ClickFlowService : AccessibilityService() {
             return
         }
         val w = wm ?: return
+        val flowKey = store.editingFuncId?.let { "func:$it" }
+            ?: store.activeKey?.let { "save:$it" }
+            ?: "unsaved:${flow.name.ifBlank { "_default" }}"
         if (quickRun == null) quickRun = QuickRunOverlay(this, w)
-        quickRun!!.show(flow) { opts ->
+        quickRun!!.show(flow, flowKey) { opts ->
             startRunWith(flow, opts)
         }
     }

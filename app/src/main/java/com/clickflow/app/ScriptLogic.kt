@@ -567,4 +567,48 @@ object ExprEval {
             Result.failure(e)
         }
     }
+
+    /** 提取算式中引用的所有变量标识符（含 runs(x) / x.次数 中的 x） */
+    fun extractVarNames(expr: String): Set<String> {
+        val (toks, _) = tokenize(expr)
+        if (toks == null) return emptySet()
+        return toks.filterIsInstance<Tok.Ident>().mapTo(LinkedHashSet()) { it.name }
+    }
+
+    /** 按词法边界整词替换算式中的变量名（支持 变量名、变量名.次数、runs(变量名)、次数(变量名)） */
+    fun replaceVarName(expr: String, oldName: String, newName: String): String {
+        if (oldName.isBlank() || newName.isBlank() || oldName == newName) return expr
+        val sb = StringBuilder(expr.length)
+        var i = 0
+        val n = expr.length
+        while (i < n) {
+            val ch = expr[i]
+            if (isIdentStart(ch)) {
+                val start = i
+                while (i < n && isIdentPart(expr[i])) i++
+                val word = expr.substring(start, i)
+                // runs(oldName) / 次数(oldName) 保持前缀关键字不变，只替换括号内变量名
+                if ((word == "runs" || word == "次数") && i < n && (expr[i] == '(' || expr[i] == '（')) {
+                    sb.append(word)
+                    sb.append(expr[i])
+                    i++
+                    while (i < n && expr[i].isWhitespace()) {
+                        sb.append(expr[i]); i++
+                    }
+                    if (i < n && isIdentStart(expr[i])) {
+                        val vStart = i
+                        while (i < n && isIdentPart(expr[i])) i++
+                        val inner = expr.substring(vStart, i)
+                        sb.append(if (inner == oldName) newName else inner)
+                    }
+                } else {
+                    sb.append(if (word == oldName) newName else word)
+                }
+            } else {
+                sb.append(ch)
+                i++
+            }
+        }
+        return sb.toString()
+    }
 }

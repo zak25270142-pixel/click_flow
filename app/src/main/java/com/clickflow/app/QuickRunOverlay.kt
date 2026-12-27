@@ -95,14 +95,18 @@ class QuickRunOverlay(
         rootView = null
     }
 
-    fun show(flow: Flow, onStart: (RunOptions) -> Unit) {
+    fun show(
+        flow: Flow,
+        flowKey: String = flow.name.ifBlank { "_default" },
+        onStart: (RunOptions) -> Unit
+    ) {
         dismiss()
         val pal = palette()
         val d = svc.resources.displayMetrics.density
         fun px(v: Float) = (v * d + 0.5f).toInt()
         val (_, shi) = svc.displaySize()
 
-        var opts = loadLastOptions(flow)
+        var opts = loadLastOptions(flowKey)
 
         val root = FrameLayout(svc).apply {
             setBackgroundColor(pal.scrim)
@@ -220,6 +224,12 @@ class QuickRunOverlay(
 
         // 1. 运行轮数
         body.addView(sectionTitle("运行轮数上限（0 = 按脚本自身运行）"))
+        body.addView(TextView(svc).apply {
+            text = "若脚本无外层循环，设为多轮或配置终止条件时也会自动循环执行"
+            textSize = 11f
+            setTextColor(pal.muted)
+            setPadding(0, 0, 0, px(5f))
+        })
         val etRounds = makeEdit("0 表示不限轮数", opts.maxRounds.toString())
         val roundsRow = LinearLayout(svc).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -286,8 +296,8 @@ class QuickRunOverlay(
         var varValEdit: EditText? = null
 
         fun syncEditsIntoOpts() {
-            val r = etRounds.text.toString().trim().toIntOrNull()?.coerceAtLeast(0) ?: 0
-            val s = etSecs.text.toString().trim().toIntOrNull()?.coerceAtLeast(0) ?: 0
+            val r = (etRounds.text.toString().trim().toLongOrNull() ?: 0L).coerceIn(0L, 999_999L).toInt()
+            val s = (etSecs.text.toString().trim().toLongOrNull() ?: 0L).coerceIn(0L, 604_800L).toInt()
             opts = opts.copy(
                 maxRounds = r,
                 maxTimeMs = s * 1000,
@@ -357,8 +367,8 @@ class QuickRunOverlay(
                         val vRow = LinearLayout(svc).apply { orientation = LinearLayout.HORIZONTAL }
                         flow.variables.take(4).forEachIndexed { idx, v ->
                             vRow.addView(makeChip(v.name, opts.stopVarName == v.name) {
+                                syncEditsIntoOpts()
                                 opts = opts.copy(stopVarName = v.name)
-                                etNm.setText(v.name)
                                 rebuildCondDetail()
                             }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
                                 if (idx > 0) marginStart = px(6f)
@@ -540,7 +550,7 @@ class QuickRunOverlay(
                     svc.toastX("请先选择要作为终止条件的布尔事件，或切回「无」")
                     return@setOnClickListener
                 }
-                saveLastOptions(flow, opts)
+                saveLastOptions(flowKey, opts)
                 dismiss()
                 onStart(opts)
             }
@@ -573,21 +583,23 @@ class QuickRunOverlay(
         }
     }
 
-    private fun loadLastOptions(flow: Flow): RunOptions {
-        val key = flow.name.ifBlank { "_default" }
+    private fun loadLastOptions(flowKey: String): RunOptions {
+        val key = flowKey.ifBlank { "_default" }
         val raw = svc.getSharedPreferences("cf_quick_run", Context.MODE_PRIVATE)
             .getString(key, null) ?: return RunOptions()
         return try {
             val o = JSONObject(raw)
+            val rawKind = o.optString("stopCondKind", "none")
+            val kind = if (rawKind in setOf("none", "snap", "var", "event")) rawKind else "none"
             RunOptions(
-                maxRounds = o.optInt("maxRounds", 0).coerceAtLeast(0),
-                maxTimeMs = o.optInt("maxTimeMs", 0).coerceAtLeast(0),
-                stopCondKind = o.optString("stopCondKind", "none"),
+                maxRounds = o.optInt("maxRounds", 0).coerceIn(0, 999_999),
+                maxTimeMs = o.optInt("maxTimeMs", 0).coerceIn(0, 604_800_000),
+                stopCondKind = kind,
                 stopNotFound = o.optBoolean("stopNotFound", false),
                 stopSnapId = o.optString("stopSnapId", ""),
                 stopThresholdOverride = o.optDouble("stopThresholdOverride", 0.0).toFloat(),
                 stopVarName = o.optString("stopVarName", ""),
-                stopVarTargetMode = o.optString("stopVarTargetMode", "value"),
+                stopVarTargetMode = o.optString("stopVarTargetMode", "value").let { if (it == "runs") "runs" else "value" },
                 stopCmpOp = ScriptLogic.normalizeCmpOp(o.optString("stopCmpOp", ">=")),
                 stopCmpValue = o.optDouble("stopCmpValue", 0.0),
                 stopEventId = o.optString("stopEventId", "")
@@ -597,9 +609,9 @@ class QuickRunOverlay(
         }
     }
 
-    private fun saveLastOptions(flow: Flow, opts: RunOptions) {
+    private fun saveLastOptions(flowKey: String, opts: RunOptions) {
         try {
-            val key = flow.name.ifBlank { "_default" }
+            val key = flowKey.ifBlank { "_default" }
             val o = JSONObject().apply {
                 put("maxRounds", opts.maxRounds)
                 put("maxTimeMs", opts.maxTimeMs)

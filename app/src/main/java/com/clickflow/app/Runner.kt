@@ -339,10 +339,12 @@ class FlowRunner(
 
     private suspend fun execList(cards: List<Card>, ctx: ExecCtx, jumpLabel: String? = null): Sig {
         var i = 0
+        var pendingJumpLabel: String? = jumpLabel
         var pendingJumpPath: List<Int>? = if (jumpLabel != null) findCursorPath(cards, jumpLabel) else null
         if (pendingJumpPath != null && pendingJumpPath.size == 1) {
             i = pendingJumpPath[0] + 1
             pendingJumpPath = null
+            pendingJumpLabel = null
         }
 
         while (i < cards.size) {
@@ -355,8 +357,10 @@ class FlowRunner(
             if (pendingJumpPath != null && pendingJumpPath.size > 1) {
                 val targetBlockIdx = pendingJumpPath[0]
                 if (targetBlockIdx in cards.indices) {
-                    val sig = execList(cards[targetBlockIdx].body, ctx.fork(), jumpLabel)
+                    val targetLbl = pendingJumpLabel
                     pendingJumpPath = null
+                    pendingJumpLabel = null
+                    val sig = execList(cards[targetBlockIdx].body, ctx.fork(), targetLbl)
                     if (sig is Sig.JUMP) {
                         val sameLevelIdx = cards.indexOfFirst { it.type == "cursor" && it.jumpLabel == sig.label }
                         if (sameLevelIdx >= 0) {
@@ -372,6 +376,7 @@ class FlowRunner(
                                 continue
                             } else {
                                 pendingJumpPath = path
+                                pendingJumpLabel = sig.label
                                 i = path[0]
                                 continue
                             }
@@ -387,6 +392,7 @@ class FlowRunner(
                     continue
                 } else {
                     pendingJumpPath = null
+                    pendingJumpLabel = null
                 }
             }
 
@@ -470,6 +476,7 @@ class FlowRunner(
                             continue
                         } else {
                             pendingJumpPath = path
+                            pendingJumpLabel = sig.label
                             i = path[0]
                             continue
                         }
@@ -497,6 +504,7 @@ class FlowRunner(
                         continue
                     } else {
                         pendingJumpPath = path
+                        pendingJumpLabel = sig.label
                         i = path[0]
                         continue
                     }
@@ -847,7 +855,8 @@ class FlowRunner(
                         log("等待直到 ${condText(card, ctx)} → 超时 ${card.maxTimeMs}ms，继续")
                         break
                     }
-                    delay(iv)
+                    val dSig = delayWithStopCheck(iv, ctx)
+                    if (dSig != Sig.NONE) return dSig
                     clearCache()
                 }
                 if (matchedOk && card.postClick) {
@@ -889,6 +898,11 @@ class FlowRunner(
                 if (nm.isEmpty()) {
                     log("✗ 算式：未指定结果变量名")
                     return Sig.NONE
+                }
+                val referenced = ExprEval.extractVarNames(card.expr)
+                val unknown = referenced.filter { it !in ctx.varValues && it !in ctx.varRuns }
+                if (unknown.isNotEmpty()) {
+                    log("⚠ 算式［$nm = ${card.expr}］包含未定义变量 ${unknown.joinToString("、")}（按 0 计算）")
                 }
                 val res = ExprEval.eval(card.expr, ctx.varValues, ctx.varRuns)
                 if (res.isFailure) {

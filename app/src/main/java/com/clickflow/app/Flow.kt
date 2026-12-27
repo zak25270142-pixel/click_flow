@@ -1379,20 +1379,28 @@ class FlowStore(private val ctx: Context) {
             while ("gs$i" in used) i++
             "gs$i"
         }
-        if (existingIdx >= 0) {
+        val (mainFile, maskFile, extras) = copySnapAssets(snap, srcImgDir, globalSnapImgDir, "g_$gid")
+        val copyFailed = snap.file.isNotBlank() && mainFile.isBlank()
+        if (copyFailed) {
+            if (maskFile.isNotBlank()) File(globalSnapImgDir, maskFile).delete()
+            extras.forEach { File(globalSnapImgDir, it).delete() }
+            if (existingIdx >= 0) {
+                return list[existingIdx]
+            }
+        }
+        if (existingIdx >= 0 && !copyFailed) {
             val old = list[existingIdx].snap
             listOfNotNull(old.file.ifBlank { null }, old.maskFile.ifBlank { null }).forEach {
                 File(globalSnapImgDir, it).delete()
             }
             old.extraFiles.forEach { File(globalSnapImgDir, it).delete() }
         }
-        val (mainFile, maskFile, extras) = copySnapAssets(snap, srcImgDir, globalSnapImgDir, "g_$gid")
         val cloned = Snapshot.fromJson(snap.toJson()).apply {
             id = gid
             globalId = gid
-            file = mainFile.ifBlank { snap.file }
-            this.maskFile = maskFile
-            this.extraFiles = extras
+            file = if (copyFailed) "" else mainFile
+            this.maskFile = if (copyFailed) "" else maskFile
+            this.extraFiles = if (copyFailed) mutableListOf() else extras
             // ROI 绑定跨脚本坐标点无法直接跨环境解析，保留固定查找框
             roiBound = false
             roiA = ""
@@ -1421,6 +1429,11 @@ class FlowStore(private val ctx: Context) {
             uniqueNm = "$rawName($idx)"; idx++
         }
         val (mainFile, maskFile, extras) = copySnapAssets(entry.snap, globalSnapImgDir, targetImgDir, "imp_$localId")
+        if (entry.snap.file.isNotBlank() && mainFile.isBlank()) {
+            if (maskFile.isNotBlank()) File(targetImgDir, maskFile).delete()
+            extras.forEach { File(targetImgDir, it).delete() }
+            return null
+        }
         val imported = Snapshot.fromJson(entry.snap.toJson()).apply {
             id = localId
             name = uniqueNm
